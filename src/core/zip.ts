@@ -6,21 +6,17 @@
  * 备份（FR-501）与导入导出（FR-504/505）都基于它。
  */
 
+import { deflateRawSync, inflateRawSync } from "zlib";
+
 type Zlib = {
 	deflateRawSync(d: Buffer): Buffer;
 	inflateRawSync(d: Buffer): Buffer;
 };
 
-let zlibCache: Zlib | null | undefined;
-function getZlib(): Zlib | null {
-	if (zlibCache !== undefined) return zlibCache;
-	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包产物是 CJS，动态 require zlib 以启用 deflate 压缩，不可用时回退 store 模式
-		zlibCache = require("zlib") as Zlib;
-	} catch {
-		zlibCache = null;
-	}
-	return zlibCache;
+const zlib: Zlib = { deflateRawSync, inflateRawSync };
+
+function getZlib(): Zlib {
+	return zlib;
 }
 
 /* ------------------------------ CRC32 ------------------------------ */

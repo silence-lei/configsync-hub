@@ -1,10 +1,10 @@
 /** 设置页：中枢 Hub / 目标库 / 同步内容 / 备份与恢复 / 高级（FR-701） */
 
-import { App, Notice, PluginSettingTab, Setting } from "obsidian";
+import { App, Notice, PluginSettingTab, Setting, type SettingDefinitionItem } from "obsidian";
 import type ConfigSyncPlugin from "../main";
 import { CATEGORIES, ConfigSyncSettings, defaultSettings, PluginInventoryItem, RemoteConfig, VaultTarget } from "../core/types";
 import { checkHub } from "../core/engine";
-import { hubBackupDir, hubConfigDir, vaultBackupDir } from "../core/paths";
+import { hubBackupDir, vaultBackupDir } from "../core/paths";
 import { parseList } from "../core/rules";
 import { pickDirectory, revealPath } from "./folderPicker";
 import { BackupListModal, ConfirmModal, formatSize } from "./modals";
@@ -27,11 +27,26 @@ const TABS: { id: TabId; key: string }[] = [
 export class ConfigSyncSettingTab extends PluginSettingTab {
 	private active: TabId = "hub";
 
+	// 本插件使用自定义六 Tab 设置页，暂不提供声明式设置定义；
+	// 返回空数组让 Obsidian 继续使用 update() 自定义渲染。
+	getSettingDefinitions(): SettingDefinitionItem[] {
+		return [];
+	}
+
 	constructor(app: App, private readonly plugin: ConfigSyncPlugin) {
 		super(app, plugin);
 	}
 
+	update(): void {
+		this.renderSettings();
+	}
+
+	/** Obsidian <1.13 的 imperative 入口，与新 update() 共用同一渲染函数 */
 	display(): void {
+		this.renderSettings();
+	}
+
+	private renderSettings(): void {
 		const { containerEl } = this;
 		containerEl.empty();
 		containerEl.addClass("configsync-hub-settings");
@@ -43,7 +58,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			if (tab.id === this.active) btn.addClass("is-active");
 			btn.onClickEvent(() => {
 				this.active = tab.id;
-				this.display();
+				this.update();
 			});
 		}
 
@@ -102,7 +117,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 					if (picked) {
 						s.hubPath = picked;
 						await this.plugin.saveSettings();
-						this.display();
+						this.update();
 					}
 				})
 			)
@@ -125,7 +140,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			.addButton((b) =>
 				b
 					.setButtonText(t("hub.init"))
-					.setWarning()
+					.setDestructive()
 					.onClick(() => {
 						const vaultPath = this.plugin.currentVaultPath;
 						if (!s.hubPath) {
@@ -144,7 +159,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 							danger: true,
 							onConfirm: async () => {
 								await this.plugin.initHubFromCurrent();
-								this.display();
+								this.update();
 							},
 						}).open();
 					})
@@ -171,10 +186,10 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 		}
 		const health = await checkHub(this.plugin.platform.fs, s.hubPath);
 		const box = el.createDiv({ cls: `configsync-hub-health-box is-${health.level}` });
-		box.createEl("div", { text: `${t("hub.health")}：${health.message}` });
+		box.createDiv({ text: `${t("hub.health")}：${health.message}` });
 		if (health.manifest) {
 			const m = health.manifest;
-			const info = box.createEl("div", { cls: "configsync-hub-muted" });
+			const info = box.createDiv({ cls: "configsync-hub-muted" });
 			info.appendText(`${t("hub.version")}: ${m.configVersion} · `);
 			info.appendText(`${t("hub.fileCount")}: ${m.files.length} · `);
 			info.appendText(`${t("hub.updatedAt")}: ${new Date(m.updatedAt).toLocaleString()}`);
@@ -214,14 +229,14 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 					const picked = await pickDirectory(this.app);
 					if (!picked) return;
 					await this.plugin.addTarget(picked);
-					this.display();
+					this.update();
 				})
 			)
 			.addButton((b) =>
 				b.setButtonText(t("common.add")).onClick(async () => {
 					if (!manualPath) return;
 					await this.plugin.addTarget(manualPath);
-					this.display();
+					this.update();
 				})
 			);
 
@@ -237,7 +252,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 					.addButton((b) =>
 						b.setButtonText(t("common.add")).onClick(async () => {
 							await this.plugin.addTarget(v.path);
-							this.display();
+							this.update();
 						})
 					);
 			}
@@ -246,7 +261,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 		new Setting(body).addButton((b) =>
 			b.setButtonText(t("targets.rescan")).onClick(async () => {
 				await this.plugin.refreshTargets();
-				this.display();
+				this.update();
 			})
 		);
 
@@ -279,13 +294,13 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			.addButton((b) =>
 				b.setButtonText(t("targets.sync")).onClick(async () => {
 					await this.plugin.syncVault(target);
-					this.display();
+					this.update();
 				})
 			)
 			.addButton((b) =>
 				b
 					.setButtonText(t("common.remove"))
-					.setWarning()
+					.setDestructive()
 					.onClick(() => {
 						new ConfirmModal(this.app, {
 							title: t("common.remove"),
@@ -295,7 +310,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 							danger: true,
 							onConfirm: async () => {
 								await this.plugin.removeTarget(target.path);
-								this.display();
+								this.update();
 							},
 						}).open();
 					})
@@ -336,7 +351,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 							if (this.pluginsExpanded && !(this.plugin.settings.pluginInventory ?? []).length) {
 								await this.plugin.scanPluginInventory();
 							}
-							this.display();
+							this.update();
 						})
 				);
 				if (this.pluginsExpanded) await this.renderPluginList(body);
@@ -438,7 +453,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			.addButton((b) =>
 				b.setButtonText(t("content.rescan")).onClick(async () => {
 					await this.plugin.scanPluginInventory();
-					this.display();
+					this.update();
 				})
 			);
 
@@ -582,7 +597,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			.addButton((b) =>
 				b
 					.setButtonText(t("common.remove"))
-					.setWarning()
+					.setDestructive()
 					.onClick(() => {
 						new ConfirmModal(this.app, {
 							title: t("common.remove"),
@@ -592,7 +607,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 							danger: true,
 							onConfirm: async () => {
 								await this.plugin.removeRemote(cfg.id);
-								this.display();
+								this.update();
 							},
 						}).open();
 					})
@@ -612,11 +627,11 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 				else s.remotes.push(remote);
 				await this.plugin.saveSettings();
 				new Notice(t("notice.remoteSaved", { name: remote.name }));
-				this.display();
+				this.update();
 			},
 			onDiscard: () => {
 				// 草稿未被写入 settings，无需回滚，只刷新列表
-				if (isNew) this.display();
+				if (isNew) this.update();
 			},
 			onTest: async (remote) => {
 				try {
@@ -632,15 +647,15 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			},
 			onPush: async (remote) => {
 				await this.plugin.pushRemote(remote);
-				this.display();
+				this.update();
 			},
 			onPull: async (remote) => {
 				await this.plugin.pullRemote(remote);
-				this.display();
+				this.update();
 			},
 			onForcePull: async (remote) => {
 				await this.plugin.pullRemote(remote, { force: true });
-				this.display();
+				this.update();
 			},
 			openHelp: (url) => this.plugin.openExternal(url),
 		}).open();
@@ -753,7 +768,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			.setHeading()
 			.addButton((b) =>
 				b.setButtonText(t("common.refresh")).onClick(() => {
-					this.display();
+					this.update();
 				})
 			);
 
@@ -777,7 +792,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 							danger: true,
 							onConfirm: async () => {
 								await this.plugin.restoreBackup(b);
-								this.display();
+								this.update();
 							},
 						}).open();
 					})
@@ -785,10 +800,10 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 				.addButton((btn) =>
 					btn
 						.setButtonText(t("backup.delete"))
-						.setWarning()
+						.setDestructive()
 						.onClick(async () => {
 							await this.plugin.deleteBackup(b);
-							this.display();
+							this.update();
 						})
 				);
 		}
@@ -841,7 +856,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 					const n = Number.parseInt(v, 10);
 					s.periodicSyncMinutes = Number.isFinite(n) && n >= 0 ? n : 0;
 					await this.plugin.saveSettings();
-					await this.plugin.setupPeriodicSync();
+					this.plugin.setupPeriodicSync();
 				})
 			);
 
@@ -871,7 +886,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			.addButton((b) =>
 				b
 					.setButtonText(t("advanced.clearLog"))
-					.setWarning()
+					.setDestructive()
 					.onClick(async () => {
 						await this.plugin.clearLog();
 						new Notice(t("notice.logCleared"));
@@ -883,12 +898,12 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			.setDesc(t("advanced.languageDesc"))
 			.addDropdown((dd) => {
 				const opts: LangPref[] = ["auto", "zh", "en"];
-				for (const o of opts) dd.addOption(o, t(`advanced.language.${o}` as string));
+				for (const o of opts) dd.addOption(o, t(`advanced.language.${o}`));
 				dd.setValue(s.language).onChange(async (v) => {
 					s.language = v as LangPref;
 					await this.plugin.saveSettings();
 					await this.plugin.refreshTranslator();
-					this.display();
+					this.update();
 				});
 			});
 
@@ -908,7 +923,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			.addButton((b) =>
 				b
 					.setButtonText(t("advanced.reset"))
-					.setWarning()
+					.setDestructive()
 					.onClick(() => {
 						new ConfirmModal(this.app, {
 							title: t("advanced.reset"),
@@ -920,7 +935,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 								const fresh: ConfigSyncSettings = defaultSettings();
 								Object.assign(this.plugin.settings, fresh);
 								await this.plugin.saveSettings();
-								this.display();
+								this.update();
 							},
 						}).open();
 					})
@@ -939,7 +954,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			new BackupListModal(this.app, this.plugin.t, backups, {
 				onRestore: async (b) => {
 					await this.plugin.restoreBackup(b);
-					this.display();
+					this.update();
 				},
 				onDelete: async (b) => {
 					await this.plugin.deleteBackup(b);

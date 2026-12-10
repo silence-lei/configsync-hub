@@ -17,7 +17,7 @@ import { pathForFile, pickViaElectronDialog, pickViaShell, revealInFileManager }
 /** 最后兜底：隐藏 <input> */
 function pickViaInput(directory: boolean, accept?: string): Promise<string | null> {
 	return new Promise((resolve) => {
-		const input = document.createElement("input");
+		const input = createEl("input");
 		input.type = "file";
 		if (directory) {
 			input.setAttribute("webkitdirectory", "");
@@ -54,7 +54,7 @@ function pickViaInput(directory: boolean, accept?: string): Promise<string | nul
 
 		const guard = window.setTimeout(() => finish(null), 5 * 60 * 1000);
 
-		document.body.appendChild(input);
+		activeDocument.body.appendChild(input);
 		const el = input as HTMLInputElement & { showPicker?: () => void };
 		if (typeof el.showPicker === "function") {
 			try {

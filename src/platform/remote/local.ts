@@ -23,24 +23,26 @@ function ensureDir(dir: string): void {
 	if (!nodeFs.existsSync(dir)) nodeFs.mkdirSync(dir, { recursive: true });
 }
 
+async function readMeta(cfg: RemoteConfig): Promise<RemoteSnapshotMeta | null> {
+	const p = paths(cfg);
+	if (!nodeFs.existsSync(p.meta)) return null;
+	try {
+		return JSON.parse(nodeFs.readFileSync(p.meta, "utf8")) as RemoteSnapshotMeta;
+	} catch {
+		return null;
+	}
+}
+
 export const localTransport: RemoteTransport = {
 	kind: "local",
 
-	async readMeta(cfg: RemoteConfig): Promise<RemoteSnapshotMeta | null> {
-		const p = paths(cfg);
-		if (!nodeFs.existsSync(p.meta)) return null;
-		try {
-			return JSON.parse(nodeFs.readFileSync(p.meta, "utf8")) as RemoteSnapshotMeta;
-		} catch {
-			return null;
-		}
-	},
+	readMeta,
 
 	async download(cfg: RemoteConfig): Promise<{ meta: RemoteSnapshotMeta; data: Buffer }> {
 		const p = paths(cfg);
 		if (!nodeFs.existsSync(p.main)) throw new Error(`该目录下没有快照文件：${p.main}`);
 		const data = nodeFs.readFileSync(p.main);
-		const meta = (await this.readMeta(cfg)) ?? {
+		const meta = (await readMeta(cfg)) ?? {
 			version: "",
 			updatedAt: new Date().toISOString(),
 			bytes: data.length,

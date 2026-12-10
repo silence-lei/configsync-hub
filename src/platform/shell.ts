@@ -10,6 +10,10 @@
  * 所有 Node / Electron 调用都收在这里，UI 层不直接碰。
  */
 
+import { spawn } from "child_process";
+import { existsSync } from "fs";
+import { platform } from "process";
+import { shell as electronShell, webUtils } from "electron";
 import { App } from "obsidian";
 import { debugLog, debugWarn } from "./debug";
 import { setTimer } from "./timers";
@@ -35,8 +39,7 @@ interface ElectronDialogApi {
 /** 当前平台，取不到时返回 "other" */
 export function platformKind(): "darwin" | "win32" | "linux" | "other" {
 	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 Node/Electron 模块；均包 try/catch 降级，缺失时走下一级方案
-		const p = (require("process") as { platform?: string }).platform;
+		const p = platform;
 		if (p === "darwin" || p === "win32" || p === "linux") return p;
 	} catch {
 		/* 忽略 */
@@ -47,9 +50,7 @@ export function platformKind(): "darwin" | "win32" | "linux" | "other" {
 /** 判断某个可执行文件是否存在（Linux 下用于探测 zenity / kdialog） */
 function hasBinary(name: string): boolean {
 	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 Node/Electron 模块；均包 try/catch 降级，缺失时走下一级方案
-		const fs = require("fs") as { existsSync: (p: string) => boolean };
-		return fs.existsSync(`/usr/bin/${name}`) || fs.existsSync(`/usr/local/bin/${name}`);
+		return existsSync(`/usr/bin/${name}`) || existsSync(`/usr/local/bin/${name}`);
 	} catch {
 		return false;
 	}
@@ -130,25 +131,14 @@ export function pickViaShell(opts: ShellPickOptions): Promise<string | null | un
 			resolve(v);
 		};
 		try {
-			// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 Node/Electron 模块；均包 try/catch 降级，缺失时走下一级方案
-			const cp = require("child_process") as {
-				spawn: (
-					c: string,
-					a: string[],
-					o?: unknown
-				) => {
-					stdout: { on: (ev: string, cb: (d: unknown) => void) => void } | null;
-					on: (ev: string, cb: (arg: unknown) => void) => void;
-				};
-			};
-			const child = cp.spawn(spec.cmd, spec.args, { windowsHide: true });
+			const child = spawn(spec.cmd, spec.args, { windowsHide: true });
 			let out = "";
-			child.stdout?.on("data", (d: unknown) => (out += String(d)));
-			child.on("error", (e: unknown) => {
+			child.stdout?.on("data", (d: Buffer) => (out += d.toString()));
+			child.on("error", (e: Error) => {
 				debugWarn("原生选择器启动失败", e);
 				done(null);
 			});
-			child.on("close", (code: unknown) => {
+			child.on("close", (code: number | null) => {
 				const p = out.trim().split("\n")[0]?.trim() || "";
 				done(code === 0 && p ? p : null);
 			});
@@ -166,9 +156,7 @@ export function pathForFile(file: File): string | null {
 	const direct = (file as File & { path?: string }).path;
 	if (direct) return direct;
 	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 Node/Electron 模块；均包 try/catch 降级，缺失时走下一级方案
-		const electron = require("electron") as { webUtils?: { getPathForFile?: (f: File) => string } };
-		const p = electron?.webUtils?.getPathForFile?.(file);
+		const p = webUtils?.getPathForFile?.(file);
 		if (p) return p;
 	} catch {
 		/* 忽略 */
@@ -179,15 +167,12 @@ export function pathForFile(file: File): string | null {
 /** 尽力在系统文件管理器中显示路径，失败时返回 false 由调用方降级 */
 export function revealInFileManager(target: string): boolean {
 	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 Node/Electron 模块；均包 try/catch 降级，缺失时走下一级方案
-		const electron = require("electron") as { shell?: { showItemInFolder?: (p: string) => void; openPath?: (p: string) => void } };
-		const shell = electron?.shell;
-		if (shell?.showItemInFolder) {
-			shell.showItemInFolder(target);
+		if (electronShell?.showItemInFolder) {
+			electronShell.showItemInFolder(target);
 			return true;
 		}
-		if (shell?.openPath) {
-			shell.openPath(target);
+		if (electronShell?.openPath) {
+			void electronShell.openPath(target);
 			return true;
 		}
 	} catch (e) {

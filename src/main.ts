@@ -31,11 +31,11 @@ import { debugLog, setDebugEnabled } from "./platform/debug";
 import { ConfigSyncSettingTab } from "./ui/settings";
 import { ConfirmModal, PreviewModal, ResultModal } from "./ui/modals";
 import { pickFile, revealPath } from "./ui/folderPicker";
-import { getTransport, authorizeRemote, REMOTE_SPECS } from "./platform/remote";
+import { getTransport, authorizeRemote } from "./platform/remote";
 import { openExternal as openExternalLink } from "./platform/remote/oauth";
 import { PLUGIN_ID } from "./core/rules";
 import { scanPluginInventory } from "./core/inventory";
-import { planRemote, pullFromRemote, pushToRemote, pruneHubBackups } from "./core/remote/sync";
+import { planRemote, pullFromRemote, pushToRemote } from "./core/remote/sync";
 
 const AUTO_PUSH_POLL_MS = 5000;
 const STATUS_CACHE_MS = 20000;
@@ -108,12 +108,12 @@ export default class ConfigSyncPlugin extends Plugin {
 			categories: { ...base.categories, ...(loaded?.categories ?? {}) },
 			backup: { ...base.backup, ...(loaded?.backup ?? {}) },
 			remote: { ...base.remote, ...(loaded?.remote ?? {}) },
-			targets: Array.isArray(loaded?.targets) ? loaded!.targets! : [],
-			excludedPlugins: Array.isArray(loaded?.excludedPlugins) ? loaded!.excludedPlugins! : [],
-			excludedPaths: Array.isArray(loaded?.excludedPaths) ? loaded!.excludedPaths! : [],
-			remotes: Array.isArray(loaded?.remotes) ? loaded!.remotes! : [],
+			targets: Array.isArray(loaded?.targets) ? loaded!.targets : [],
+			excludedPlugins: Array.isArray(loaded?.excludedPlugins) ? loaded!.excludedPlugins : [],
+			excludedPaths: Array.isArray(loaded?.excludedPaths) ? loaded!.excludedPaths : [],
+			remotes: Array.isArray(loaded?.remotes) ? loaded!.remotes : [],
 			pluginSelection: { ...(loaded?.pluginSelection ?? {}) },
-			pluginInventory: Array.isArray(loaded?.pluginInventory) ? loaded!.pluginInventory! : [],
+			pluginInventory: Array.isArray(loaded?.pluginInventory) ? loaded!.pluginInventory : [],
 		};
 		this.settings.schemaVersion = SETTINGS_SCHEMA_VERSION;
 		setDebugEnabled(this.settings.debugConsole === true);
@@ -534,13 +534,13 @@ export default class ConfigSyncPlugin extends Plugin {
 		const tab = this.settingsTab;
 		if (!tab) return;
 		try {
-			const el = tab.containerEl as HTMLElement;
+			const el = tab.containerEl;
 			if (!el || !el.isConnected) return;
-			const active = document.activeElement;
-			if (active instanceof HTMLElement && (active.tagName === "INPUT" || active.tagName === "TEXTAREA") && el.contains(active)) {
+			const active = activeDocument.activeElement as HTMLElement | null;
+			if (active?.instanceOf(HTMLElement) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA") && el.contains(active)) {
 				return;
 			}
-			tab.display();
+			tab.update();
 		} catch (e) {
 			debugLog("refreshSettingsView 跳过：", e);
 		}
@@ -755,8 +755,8 @@ export default class ConfigSyncPlugin extends Plugin {
 						this.t("notice.cloudUpdate", { name: cfg.name, version: plan.remoteMeta.version }),
 						0
 					);
-					notice.noticeEl.addClass("configsync-hub-notice");
-					notice.noticeEl.addEventListener("click", () => {
+					notice.messageEl.addClass("configsync-hub-notice");
+					notice.messageEl.addEventListener("click", () => {
 						notice.hide();
 						void this.pullRemote(cfg);
 					});
@@ -809,8 +809,8 @@ export default class ConfigSyncPlugin extends Plugin {
 			if (vp.summary.create + vp.summary.update + vp.summary.delete === 0) return;
 
 			const notice = new Notice(this.t("notice.updateAvailable", { version: plan.configVersion }), 0);
-			notice.noticeEl.addClass("configsync-hub-notice");
-			notice.noticeEl.addEventListener("click", () => {
+			notice.messageEl.addClass("configsync-hub-notice");
+			notice.messageEl.addEventListener("click", () => {
 				notice.hide();
 				void this.pullToCurrentVault();
 			});

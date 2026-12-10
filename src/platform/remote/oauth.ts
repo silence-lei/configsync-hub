@@ -6,6 +6,10 @@
  * 只需要 clientId（公开客户端），不需要 client secret。
  */
 
+import { execFile } from "child_process";
+import { createHash, randomBytes } from "crypto";
+import { shell as electronShell } from "electron";
+import { createServer } from "http";
 import { http } from "./http";
 
 export interface OAuthClient {
@@ -28,11 +32,17 @@ export interface TokenResult {
 	expiresAt?: number;
 }
 
+/** 从 OAuth JSON 响应里安全地取字符串字段，避免把对象字符串化成 [object Object] */
+function tokenField(json: Record<string, unknown>, key: string): string | undefined {
+	const value = json[key];
+	if (typeof value === "string") return value;
+	if (typeof value === "number") return String(value);
+	return undefined;
+}
+
 function randomString(bytes = 32): string {
 	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 Node 模块；均包 try/catch 降级，缺失时走纯 JS 兜底
-		const crypto = require("crypto") as { randomBytes: (n: number) => Buffer };
-		return crypto.randomBytes(bytes).toString("base64url");
+		return randomBytes(bytes).toString("base64url");
 	} catch {
 		let s = "";
 		for (let i = 0; i < bytes; i++) s += String.fromCharCode(Math.floor(Math.random() * 256));
@@ -41,11 +51,7 @@ function randomString(bytes = 32): string {
 }
 
 function sha256Base64Url(input: string): string {
-	// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 Node 模块；均包 try/catch 降级，缺失时走纯 JS 兜底
-	const crypto = require("crypto") as {
-		createHash: (alg: string) => { update: (d: Buffer) => { digest: (enc: string) => string }; digest: (enc: string) => string };
-	};
-	return crypto.createHash("sha256").update(Buffer.from(input, "utf8")).digest("base64url");
+	return createHash("sha256").update(Buffer.from(input, "utf8")).digest("base64url");
 }
 
 function basicHeader(clientId: string, clientSecret?: string): string {
@@ -54,21 +60,17 @@ function basicHeader(clientId: string, clientSecret?: string): string {
 
 function openBrowser(url: string): void {
 	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 Node 模块；均包 try/catch 降级，缺失时走纯 JS 兜底
-		const electron = require("electron") as { shell?: { openExternal?: (u: string) => void } };
-		if (electron?.shell?.openExternal) {
-			electron.shell.openExternal(url);
+		if (electronShell?.openExternal) {
+			void electronShell.openExternal(url);
 			return;
 		}
 	} catch {
 		/* 忽略 */
 	}
 	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 Node 模块；均包 try/catch 降级，缺失时走纯 JS 兜底
-		const cp = require("child_process") as { execFile: (c: string, a: string[]) => void };
 		const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
 		const args = cmd === "cmd" ? ["/c", "start", "", url] : [url];
-		cp.execFile(cmd, args);
+		execFile(cmd, args);
 	} catch {
 		/* 忽略，用户可手动打开 URL */
 	}
@@ -89,10 +91,11 @@ async function exchangeToken(client: OAuthClient, code: string, redirectUri: str
 	const res = await http(client.tokenUrl, { method: "POST", headers, body: body.toString(), timeoutMs: 30000 });
 	if (!res.ok) throw new Error(`换取 access token 失败（HTTP ${res.status}）: ${res.text.slice(0, 300)}`);
 	const json = res.json() as Record<string, unknown>;
-	const access = String(json["access_token"] ?? "");
+	const access = tokenField(json, "access_token");
 	if (!access) throw new Error("授权响应中没有 access_token");
 	const out: TokenResult = { accessToken: access };
-	if (json["refresh_token"]) out.refreshToken = String(json["refresh_token"]);
+	const refresh = tokenField(json, "refresh_token");
+	if (refresh) out.refreshToken = refresh;
 	const expiresIn = Number(json["expires_in"]);
 	if (Number.isFinite(expiresIn)) out.expiresAt = Date.now() + expiresIn * 1000;
 	return out;
@@ -117,10 +120,9 @@ export async function authorize(client: OAuthClient): Promise<TokenResult> {
 	}
 	const url = `${client.authorizeUrl}?${params.toString()}`;
 
-	// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 Node 模块；均包 try/catch 降级，缺失时走纯 JS 兜底
-	const httpMod = require("http") as typeof import("http");
+	 
 	const code = await new Promise<string>((resolve, reject) => {
-		const server = httpMod.createServer((req, res) => {
+		const server = createServer((req, res) => {
 			const requestUrl = new URL(req.url ?? "/", redirectUri);
 			if (requestUrl.pathname !== "/callback") {
 				res.writeHead(404).end("not found");
@@ -132,9 +134,9 @@ export async function authorize(client: OAuthClient): Promise<TokenResult> {
 			res.end(
 				err
 					? `<h1>授权失败</h1><p>${err}</p><p>可以关闭这个页面了。</p>`
-					: `<h1>授权成功</h1><p>请回到 Obsidian 继续。</p><script>setTimeout(()=>window.close(),1500)</script>`
+					: `<h1>授权成功</h1><p>请回到 Obsidian 继续。</p><script>window.setTimeout(()=>window.close(),1500)</script>`
 			);
-			setTimeout(() => {
+			window.setTimeout(() => {
 				try {
 					server.close();
 				} catch {
@@ -149,7 +151,7 @@ export async function authorize(client: OAuthClient): Promise<TokenResult> {
 		server.listen(port, "127.0.0.1", () => {
 			openBrowser(url);
 		});
-		setTimeout(() => {
+		window.setTimeout(() => {
 			try {
 				server.close();
 			} catch {
@@ -175,10 +177,11 @@ export async function refresh(client: OAuthClient, refreshToken: string): Promis
 	const res = await http(client.tokenUrl, { method: "POST", headers, body: body.toString(), timeoutMs: 30000 });
 	if (!res.ok) throw new Error(`刷新 token 失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`);
 	const json = res.json() as Record<string, unknown>;
-	const access = String(json["access_token"] ?? "");
+	const access = tokenField(json, "access_token");
 	if (!access) throw new Error("刷新响应中没有 access_token");
 	const out: TokenResult = { accessToken: access };
-	if (json["refresh_token"]) out.refreshToken = String(json["refresh_token"]);
+	const refresh = tokenField(json, "refresh_token");
+	if (refresh) out.refreshToken = refresh;
 	const expiresIn = Number(json["expires_in"]);
 	if (Number.isFinite(expiresIn)) out.expiresAt = Date.now() + expiresIn * 1000;
 	return out;

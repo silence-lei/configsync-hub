@@ -30,7 +30,7 @@ export class ConfirmModal extends Modal {
 		new Setting(contentEl)
 			.addButton((b) => {
 				b.setButtonText(this.opts.confirmText).setCta();
-				if (this.opts.danger) b.setWarning();
+				if (this.opts.danger) b.setDestructive();
 				b.onClick(async () => {
 					this.close();
 					await this.opts.onConfirm();
@@ -131,11 +131,11 @@ export class ResultModal extends Modal {
 			const details = contentEl.createEl("details");
 			details.createEl("summary", { text: `${statusIcon(res.status)} ${res.vaultName}（${res.status}）` });
 			const body = details.createDiv();
-			body.createEl("div", {
+			body.createDiv({
 				text: `+${res.summary.create} ~${res.summary.update} -${res.summary.delete} =${res.summary.skip}`,
 			});
-			if (res.error) body.createEl("div", { text: res.error, cls: "configsync-hub-error" });
-			if (res.backupPath) body.createEl("div", { text: res.backupPath, cls: "configsync-hub-muted" });
+			if (res.error) body.createDiv({ text: res.error, cls: "configsync-hub-error" });
+			if (res.backupPath) body.createDiv({ text: res.backupPath, cls: "configsync-hub-muted" });
 		}
 	}
 
@@ -181,7 +181,7 @@ export class BackupListModal extends Modal {
 				await this.handlers.onRestore(b);
 			}));
 			row.addButton((btn) =>
-				btn.setButtonText(t("backup.delete")).setWarning().onClick(async () => {
+				btn.setButtonText(t("backup.delete")).setDestructive().onClick(async () => {
 					await this.handlers.onDelete(b);
 					this.close();
 					// 删除后重新打开以刷新列表

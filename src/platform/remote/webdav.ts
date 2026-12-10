@@ -50,24 +50,26 @@ async function ensureCollection(c: WebDavCfg, file: string): Promise<void> {
 	}
 }
 
+async function readMeta(cfg: RemoteConfig): Promise<RemoteSnapshotMeta | null> {
+	const c = readCfg(cfg);
+	const res = await http(fileHref(c, c.meta), { headers: authHeader(c), timeoutMs: 20000 });
+	if (res.status === 404) return null;
+	if (!res.ok) throw new Error(`读取 meta 失败（HTTP ${res.status}）`);
+	try {
+		return JSON.parse(res.text) as RemoteSnapshotMeta;
+	} catch {
+		return null;
+	}
+}
+
 export const webdavTransport: RemoteTransport = {
 	kind: "webdav",
 
-	async readMeta(cfg: RemoteConfig): Promise<RemoteSnapshotMeta | null> {
-		const c = readCfg(cfg);
-		const res = await http(fileHref(c, c.meta), { headers: authHeader(c), timeoutMs: 20000 });
-		if (res.status === 404) return null;
-		if (!res.ok) throw new Error(`读取 meta 失败（HTTP ${res.status}）`);
-		try {
-			return JSON.parse(res.text) as RemoteSnapshotMeta;
-		} catch {
-			return null;
-		}
-	},
+	readMeta,
 
 	async download(cfg: RemoteConfig): Promise<{ meta: RemoteSnapshotMeta; data: Buffer }> {
 		const c = readCfg(cfg);
-		const meta = await this.readMeta(cfg);
+		const meta = await readMeta(cfg);
 		const res = await httpBuffer(fileHref(c, c.main), { headers: authHeader(c), timeoutMs: 180000 });
 		if (res.status === 404) throw new Error("WebDAV 上没有找到快照文件");
 		if (res.status !== 200) throw new Error(`下载失败（HTTP ${res.status}）`);

@@ -1,6 +1,12 @@
-# ConfigSync — Obsidian 跨 Vault 配置同步插件
+# ConfigSync Hub
 
 一次配置，多库生效。用一个**配置中枢（Hub）**保存 `.obsidian` 的权威副本，再分发到任意数量的 vault。
+
+## English
+
+ConfigSync Hub is an Obsidian plugin that keeps one authoritative copy of your `.obsidian` configuration in a central Hub and distributes it to any number of vaults. It syncs community plugins, themes, CSS snippets, hotkeys and app settings with incremental updates, automatic backups, per-plugin selection and optional cloud storage (GitHub, GitLab, Gitea, Google Drive, OneDrive, WebDAV or a local sync folder).
+
+The plugin is desktop-only because cross-vault sync needs direct filesystem access outside the current vault. All data stays in your own Hub and chosen storage provider; there is no telemetry or third-party analytics.
 
 > 对应需求文档：《ConfigSync — Obsidian 跨 Vault 配置同步插件》需求文档 v1.0
 > 当前实现范围：v0.1（MVP）+ 部分 v0.5 特性，见文末「实现范围」。

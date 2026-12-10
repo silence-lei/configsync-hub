@@ -225,7 +225,7 @@ export async function resetVaultState(fs: FsApi, vaultPath: string): Promise<voi
 		...(current ?? {}),
 		fileFingerprints: {},
 		lastSyncAt: new Date().toISOString(),
-	} as VaultSyncState);
+	});
 }
 
 /* --------------------------- 导出 / 导入 --------------------------- */
