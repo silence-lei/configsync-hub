@@ -120,7 +120,7 @@ export class RemoteEditModal extends Modal {
 			.addButton((b) =>
 				b
 					.setButtonText(t("remote.pullForce"))
-					.setWarning()
+					.setDestructive()
 					.onClick(async () => {
 						await this.actions.onForcePull(cfg);
 						this.close();

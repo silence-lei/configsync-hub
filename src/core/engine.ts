@@ -111,7 +111,7 @@ export async function pushToHub(
 	const { hubPath, sourceVaultPath, rules } = opts;
 	if (!hubPath) throw new Error("未设置 Hub 目录");
 	const sourceDir = vaultConfigDir(sourceVaultPath);
-	if (!(await fs.exists(sourceDir))) throw new Error(`源库没有 .obsidian 目录：${sourceVaultPath}`);
+	if (!(await fs.exists(sourceDir))) throw new Error(`源库没有 ${OBSIDIAN_DIR} 目录：${sourceVaultPath}`);
 
 	await fs.mkdirp(hubPath);
 	const configDir = hubConfigDir(hubPath);

@@ -113,7 +113,7 @@ async function putFile(kind: GitHostKind, cfg: RemoteConfig, file: string, body:
 	};
 
 	if (kind === "gitlab") {
-		await requireOk(
+		requireOk(
 			await http(fileUrl(kind, g, file), {
 				method: "PUT",
 				headers,
@@ -146,7 +146,7 @@ async function putFile(kind: GitHostKind, cfg: RemoteConfig, file: string, body:
 	};
 	if (sha) payload["sha"] = sha;
 
-	await requireOk(
+	requireOk(
 		await http(fileUrl(kind, g, file), { method: "PUT", headers, body: JSON.stringify(payload), timeoutMs: 120000 }),
 		"上传远端文件"
 	);

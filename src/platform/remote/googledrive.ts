@@ -110,21 +110,23 @@ async function getFile(cfg: RemoteConfig, name: string): Promise<Buffer | null> 
 	return result;
 }
 
+async function readMeta(cfg: RemoteConfig): Promise<RemoteSnapshotMeta | null> {
+	const raw = await getFile(cfg, metaName(cfg));
+	if (!raw) return null;
+	try {
+		return JSON.parse(raw.toString("utf8")) as RemoteSnapshotMeta;
+	} catch {
+		return null;
+	}
+}
+
 export const googleDriveTransport: RemoteTransport = {
 	kind: "googledrive",
 
-	async readMeta(cfg: RemoteConfig): Promise<RemoteSnapshotMeta | null> {
-		const raw = await getFile(cfg, metaName(cfg));
-		if (!raw) return null;
-		try {
-			return JSON.parse(raw.toString("utf8")) as RemoteSnapshotMeta;
-		} catch {
-			return null;
-		}
-	},
+	readMeta,
 
 	async download(cfg: RemoteConfig): Promise<{ meta: RemoteSnapshotMeta; data: Buffer }> {
-		const meta = await this.readMeta(cfg);
+		const meta = await readMeta(cfg);
 		const data = await getFile(cfg, zipName(cfg));
 		if (!data) throw new Error("云端没有找到快照文件");
 		return {

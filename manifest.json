@@ -1,8 +1,8 @@
 {
   "id": "configsync-hub",
   "name": "ConfigSync Hub",
-  "version": "0.2.6",
-  "minAppVersion": "1.4.0",
+  "version": "0.2.7",
+  "minAppVersion": "1.13.0",
   "description": "跨 Vault 同步配置：一次配置，多库生效。Sync plugins, themes, CSS snippets, hotkeys and settings from one central hub.",
   "author": "silence-lei",
   "authorUrl": "https://github.com/silence-lei",

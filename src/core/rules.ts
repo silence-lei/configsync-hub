@@ -104,11 +104,13 @@ export function globToRegExp(pattern: string): RegExp {
 	return new RegExp("^" + re + "$", "i");
 }
 
+export type ExclusionReason = "none" | "never" | "category" | "plugin" | "path";
+
 export interface RuleSet {
 	/** 该文件是否应当参与同步 */
 	isSynced(rel: string): boolean;
 	/** 是否应当被规则排除（区别于分类未开启） */
-	excludedBy(rel: string): "none" | "never" | "category" | "plugin" | "path";
+	excludedBy(rel: string): ExclusionReason;
 }
 
 /** 由设置构建规则集 */
@@ -121,27 +123,29 @@ export function buildRuleSet(settings: ConfigSyncSettings): RuleSet {
 		.filter(Boolean)
 		.map((s) => globToRegExp(s));
 
+	function excludedBy(rel: string): ExclusionReason {
+		const p = normalizeRel(rel);
+		if (isNeverSynced(p)) return "never";
+		const cat = classify(p);
+		if (!cat) return "category";
+		if (categories[cat] === false) return "category";
+		const id = pluginIdOf(p);
+		if (id) {
+			// 勾选列表优先：显式关闭的直接排除；未列出的默认参与同步
+			if (selection[id] === false) return "plugin";
+			if (excludedPlugins.indexOf(id) >= 0) return "plugin";
+		}
+		for (const re of pathPatterns) {
+			if (re.test(p)) return "path";
+		}
+		return "none";
+	}
+
 	return {
 		isSynced(rel) {
-			return this.excludedBy(rel) === "none";
+			return excludedBy(rel) === "none";
 		},
-		excludedBy(rel) {
-			const p = normalizeRel(rel);
-			if (isNeverSynced(p)) return "never";
-			const cat = classify(p);
-			if (!cat) return "category";
-			if (categories[cat] === false) return "category";
-			const id = pluginIdOf(p);
-			if (id) {
-				// 勾选列表优先：显式关闭的直接排除；未列出的默认参与同步
-				if (selection[id] === false) return "plugin";
-				if (excludedPlugins.indexOf(id) >= 0) return "plugin";
-			}
-			for (const re of pathPatterns) {
-				if (re.test(p)) return "path";
-			}
-			return "none";
-		},
+		excludedBy,
 	};
 }
 

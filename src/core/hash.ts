@@ -5,20 +5,15 @@
  * 两者都不可用时回退到内置纯 TS 实现，保证插件在任何桌面端环境都能工作。
  */
 
+import { createHash } from "crypto";
+
 type NodeCrypto = {
 	createHash(alg: string): { update(d: Uint8Array): { digest(enc: string): string } };
 };
 
-let nodeCrypto: NodeCrypto | null | undefined;
+const nodeCrypto: NodeCrypto = { createHash };
 
-function getNodeCrypto(): NodeCrypto | null {
-	if (nodeCrypto !== undefined) return nodeCrypto;
-	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包产物是 CJS，渲染进程里需动态 require Node 的 crypto 做哈希加速，缺失时回退纯 TS 实现
-		nodeCrypto = require("crypto") as NodeCrypto;
-	} catch {
-		nodeCrypto = null;
-	}
+function getNodeCrypto(): NodeCrypto {
 	return nodeCrypto;
 }
 
@@ -27,9 +22,9 @@ export async function sha256(data: Uint8Array): Promise<string> {
 	if (c) {
 		return c.createHash("sha256").update(data).digest("hex");
 	}
-	const subtle = (globalThis as { crypto?: { subtle?: SubtleCrypto } })?.crypto?.subtle;
+	const subtle = typeof crypto !== "undefined" ? crypto.subtle : undefined;
 	if (subtle) {
-		const buf = await subtle.digest("SHA-256", data as BufferSource);
+		const buf = await subtle.digest("SHA-256", data);
 		return bufferToHex(new Uint8Array(buf));
 	}
 	return sha256Pure(data);

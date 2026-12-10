@@ -24,15 +24,10 @@ export interface HttpResponse {
 
 async function globalFetch(): Promise<typeof fetch | null> {
 	try {
-		const g = globalThis as unknown as { fetch?: typeof fetch };
-		if (typeof g.fetch === "function") return g.fetch.bind(globalThis);
-	} catch {
-		/* ignore */
-	}
-	try {
-		// eslint-disable-next-line @typescript-eslint/no-var-requires -- 打包为 CJS 后需在运行时动态取 undici；取不到时回退全局 fetch，两者都缺才报错
-		const undici = require("undici") as { fetch?: typeof fetch } | undefined;
-		if (undici?.fetch) return undici.fetch as typeof fetch;
+		if (typeof window !== "undefined" && typeof window.fetch === "function") {
+			// 用箭头函数包一层，避免把 window 的方法直接摘下来丢失 this
+			return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => window.fetch(input, init);
+		}
 	} catch {
 		/* ignore */
 	}
@@ -44,9 +39,9 @@ export async function http(url: string, opts: HttpOptions = {}): Promise<HttpRes
 	if (!fetchFn) throw new Error("当前环境不支持 fetch，无法进行云端同步");
 
 	const controller = typeof AbortController === "function" ? new AbortController() : null;
-	let timer: ReturnType<typeof setTimeout> | null = null;
+	let timer: number | null = null;
 	if (controller && opts.timeoutMs) {
-		timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+		timer = window.setTimeout(() => controller.abort(), opts.timeoutMs);
 	}
 
 	try {
@@ -72,7 +67,7 @@ export async function http(url: string, opts: HttpOptions = {}): Promise<HttpRes
 			header: (name: string) => headers[name.toLowerCase()] ?? null,
 		};
 	} finally {
-		if (timer) clearTimeout(timer);
+		if (timer) window.clearTimeout(timer);
 	}
 }
 
@@ -81,9 +76,9 @@ export async function httpBuffer(url: string, opts: HttpOptions = {}): Promise<{
 	const fetchFn = await globalFetch();
 	if (!fetchFn) throw new Error("当前环境不支持 fetch，无法进行云端同步");
 	const controller = typeof AbortController === "function" ? new AbortController() : null;
-	let timer: ReturnType<typeof setTimeout> | null = null;
+	let timer: number | null = null;
 	if (controller && opts.timeoutMs) {
-		timer = setTimeout(() => controller.abort(), opts.timeoutMs);
+		timer = window.setTimeout(() => controller.abort(), opts.timeoutMs);
 	}
 	try {
 		const init: RequestInit = {
@@ -104,7 +99,7 @@ export async function httpBuffer(url: string, opts: HttpOptions = {}): Promise<{
 			header: (name: string) => headers[name.toLowerCase()] ?? null,
 		};
 	} finally {
-		if (timer) clearTimeout(timer);
+		if (timer) window.clearTimeout(timer);
 	}
 }
 
