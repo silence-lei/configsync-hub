@@ -27,8 +27,8 @@ const TABS: { id: TabId; key: string }[] = [
 export class ConfigSyncSettingTab extends PluginSettingTab {
 	private active: TabId = "hub";
 
-	// 本插件使用自定义六 Tab 设置页，暂不提供声明式设置定义；
-	// 返回空数组让 Obsidian 继续使用 update() 自定义渲染。
+	// 本插件是自定义六 Tab 设置页，不提供声明式设置定义。
+	// 返回空数组时 Obsidian 不会接管渲染，仍然调用下面的 display()。
 	getSettingDefinitions(): SettingDefinitionItem[] {
 		return [];
 	}
@@ -37,7 +37,17 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 		super(app, plugin);
 	}
 
+	/** Obsidian 打开设置页时调用（声明式定义为空，渲染入口仍是这里）。 */
+	display(): void {
+		this.renderSettings();
+	}
+
+	/** 供 plugin.refreshSettingsView() 在设置页可见时原地刷新，不重开页面。 */
 	update(): void {
+		// Obsidian 在 addSettingTab() 时也会调用一次 update()（用于搜索索引），
+		// 那个时机容器可能还没创建，先判活再渲染；已创建但未挂载时照常渲染即可。
+		const el: HTMLElement | undefined = this.containerEl;
+		if (!el) return;
 		this.renderSettings();
 	}
 
