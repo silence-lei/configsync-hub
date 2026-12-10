@@ -157,6 +157,48 @@ export async function pushToHub(
 	return { manifest, copied, skipped, configVersion: manifest.configVersion };
 }
 
+/**
+ * 清理 Hub/backups 里的历史 manifest 快照，只保留最近 keep 份。
+ *
+ * 这里只删除本插件生成的 `manifest-*.json`，不会影响 config/ 目录或当前
+ * manifest.json；keep <= 0 表示不清理。
+ */
+export async function pruneHubManifestBackups(
+	fs: FsApi,
+	hubPath: string,
+	keep: number,
+	logger: Logger = new NullLogger()
+): Promise<number> {
+	if (keep <= 0) return 0;
+	const dir = hubBackupDir(hubPath);
+	if (!(await fs.exists(dir))) return 0;
+	let names: string[];
+	try {
+		names = await fs.readdir(dir);
+	} catch (e) {
+		logger.warn(`无法读取 Hub 历史目录 ${dir}: ${String(e)}`);
+		return 0;
+	}
+	const items: { abs: string; mtimeMs: number }[] = [];
+	for (const name of names) {
+		if (!name.startsWith("manifest-") || !name.endsWith(".json")) continue;
+		const abs = path.join(dir, name);
+		const st = await fs.stat(abs);
+		if (st && st.isFile) items.push({ abs, mtimeMs: st.mtimeMs });
+	}
+	items.sort((a, b) => b.mtimeMs - a.mtimeMs || a.abs.localeCompare(b.abs));
+	let removed = 0;
+	for (const item of items.slice(keep)) {
+		try {
+			await fs.remove(item.abs);
+			removed++;
+		} catch (e) {
+			logger.warn(`清理历史 manifest 失败 ${item.abs}: ${String(e)}`);
+		}
+	}
+	return removed;
+}
+
 /* ---------------------------- 生成计划 ---------------------------- */
 
 export interface SyncPlan {

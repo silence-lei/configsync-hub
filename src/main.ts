@@ -12,7 +12,7 @@ import { moment, Notice, Platform, Plugin } from "obsidian";
 import { ConfigSyncSettings, defaultSettings, PluginInventoryItem, RemoteConfig, SETTINGS_SCHEMA_VERSION, VaultTarget } from "./core/types";
 import { FsApi } from "./core/fs";
 import { RuleSet, buildRuleSet } from "./core/rules";
-import { SyncPlan, applyPlan, checkHub, markVaultSynced, planSync, pushToHub, readVaultState, SyncReport, VaultSyncStatus } from "./core/engine";
+import { SyncPlan, applyPlan, checkHub, markVaultSynced, planSync, pruneHubManifestBackups, pushToHub, readVaultState, SyncReport, VaultSyncStatus } from "./core/engine";
 import {
 	BackupInfo,
 	createVaultBackup,
@@ -290,6 +290,9 @@ export default class ConfigSyncPlugin extends Plugin {
 			await markVaultSynced(this.fs, { vaultPath, configVersion: res.configVersion }, this.logger);
 			this.settings.updateNotifiedVersion = res.configVersion;
 			await this.saveSettings();
+			if (this.settings.hubManifestAutoPrune) {
+				await pruneHubManifestBackups(this.fs, this.hubPath, this.settings.hubManifestKeep, this.logger);
+			}
 			this.invalidateStatus();
 			this.refreshSettingsView();
 		} catch (e) {
@@ -314,6 +317,9 @@ export default class ConfigSyncPlugin extends Plugin {
 			await markVaultSynced(this.fs, { vaultPath, configVersion: res.configVersion }, this.logger);
 			this.settings.updateNotifiedVersion = res.configVersion;
 			await this.saveSettings();
+			if (this.settings.hubManifestAutoPrune) {
+				await pruneHubManifestBackups(this.fs, this.hubPath, this.settings.hubManifestKeep, this.logger);
+			}
 			this.lastConfigSignature = this.configSignature(vaultPath);
 			this.invalidateStatus();
 			this.refreshSettingsView();
@@ -321,6 +327,18 @@ export default class ConfigSyncPlugin extends Plugin {
 		} catch (e) {
 			new Notice(this.errMsg(e));
 		}
+	}
+
+	/** 手动按保留份数清理 Hub/backups 里的历史 manifest */
+	async pruneHubManifestHistory(): Promise<void> {
+		if (!this.hubPath) {
+			new Notice(this.t("notice.hubNotSet"));
+			return;
+		}
+		const keep = this.settings.hubManifestKeep > 0 ? this.settings.hubManifestKeep : 10;
+		const removed = await pruneHubManifestBackups(this.fs, this.hubPath, keep, this.logger);
+		new Notice(this.t("notice.hubManifestPruned", { count: String(removed), keep: String(keep) }));
+		this.refreshSettingsView();
 	}
 
 	async pullToCurrentVault(): Promise<void> {

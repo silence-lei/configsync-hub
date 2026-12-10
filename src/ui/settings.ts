@@ -4,7 +4,7 @@ import { App, Notice, PluginSettingTab, Setting } from "obsidian";
 import type ConfigSyncPlugin from "../main";
 import { CATEGORIES, ConfigSyncSettings, defaultSettings, PluginInventoryItem, RemoteConfig, VaultTarget } from "../core/types";
 import { checkHub } from "../core/engine";
-import { hubConfigDir, vaultBackupDir } from "../core/paths";
+import { hubBackupDir, hubConfigDir, vaultBackupDir } from "../core/paths";
 import { parseList } from "../core/rules";
 import { pickDirectory, revealPath } from "./folderPicker";
 import { BackupListModal, ConfirmModal, formatSize } from "./modals";
@@ -677,6 +677,36 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 						await this.plugin.saveSettings();
 					})
 			);
+
+		new Setting(body).setName(t("backup.hubHistory")).setHeading();
+
+		new Setting(body)
+			.setName(t("backup.hubHistoryKeep"))
+			.setDesc(t("backup.hubHistoryKeepDesc", { dir: s.hubPath ? hubBackupDir(s.hubPath) : "-" }))
+			.addText((text) =>
+				text
+					.setValue(String(s.hubManifestKeep))
+					.onChange(async (v) => {
+						const n = Number.parseInt(v, 10);
+						s.hubManifestKeep = Number.isFinite(n) && n > 0 ? n : 10;
+						await this.plugin.saveSettings();
+					})
+			);
+
+		new Setting(body)
+			.setName(t("backup.hubHistoryAuto"))
+			.setDesc(t("backup.hubHistoryAutoDesc"))
+			.addToggle((tg) =>
+				tg.setValue(s.hubManifestAutoPrune).onChange(async (v) => {
+					s.hubManifestAutoPrune = v;
+					await this.plugin.saveSettings();
+				})
+			);
+
+		new Setting(body)
+			.setName(t("backup.hubHistoryPrune"))
+			.setDesc(t("backup.hubHistoryPruneDesc"))
+			.addButton((b) => b.setButtonText(t("backup.hubHistoryPrune")).onClick(() => void this.plugin.pruneHubManifestHistory()));
 
 		new Setting(body)
 			.setName(t("backup.scope"))

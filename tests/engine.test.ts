@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { MemoryFs } from "./memoryFs";
 import { defaultSettings } from "../src/core/types";
 import { buildRuleSet } from "../src/core/rules";
-import { applyPlan, planSync, pushToHub, checkHub, vaultStatus, readVaultState, markVaultSynced } from "../src/core/engine";
+import { applyPlan, planSync, pushToHub, checkHub, vaultStatus, readVaultState, markVaultSynced, pruneHubManifestBackups } from "../src/core/engine";
 import { listBackups, restoreBackup } from "../src/core/backup";
 import { readZip } from "../src/core/zip";
 import { NullLogger } from "../src/core/logger";
@@ -249,6 +249,21 @@ test("目标库拉取后记录版本，再次检查为一致", async () => {
 	const health = await checkHub(fs, HUB);
 	assert.equal((await readVaultState(fs, TARGET)).lastSyncVersion, health.manifest?.configVersion);
 	assert.equal(await vaultStatus(fs, TARGET, await planSync(fs, { hubPath: HUB, targets: s.targets, rules, prune: false }, new NullLogger())), "consistent");
+});
+
+test("Hub manifest 历史清理：只删 manifest-*.json，保留最近 N 份", async () => {
+	const fs = new MemoryFs();
+	const dir = path.join(HUB, "backups");
+	for (let i = 1; i <= 5; i++) fs.seed(path.join(dir, `manifest-2026.01.0${i}-1.json`), "{}");
+	fs.seed(path.join(dir, "notes.txt"), "keep me");
+
+	assert.equal(await pruneHubManifestBackups(fs, HUB, 0), 0, "keep=0 时不做任何清理");
+	assert.equal(await pruneHubManifestBackups(fs, HUB, 2), 3);
+	const names = await fs.readdir(dir);
+	assert.equal(names.filter((n) => n.startsWith("manifest-") && n.endsWith(".json")).length, 2);
+	assert.ok(names.includes("notes.txt"), "非 manifest 文件不能被删除");
+	assert.ok(fs.has(path.join(dir, "manifest-2026.01.04-1.json")));
+	assert.ok(fs.has(path.join(dir, "manifest-2026.01.05-1.json")));
 });
 
 test("Hub 健康检查", async () => {

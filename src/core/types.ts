@@ -157,6 +157,10 @@ export interface ConfigSyncSettings {
 	/** 是否删除目标库中 Hub 已不存在的文件 */
 	pruneExtraneous: boolean;
 	backup: BackupPolicy;
+	/** Hub/backups 中保留的历史 manifest 份数（每次推送归档旧版本） */
+	hubManifestKeep: number;
+	/** 每次推送 Hub 后自动清理超出保留份数的历史 manifest */
+	hubManifestAutoPrune: boolean;
 	/** 启动时静默检查 Hub 版本 */
 	startupCheck: boolean;
 	/** 启动检查已经提醒过的 Hub 版本，避免同一版反复弹通知 */
@@ -199,6 +203,8 @@ export function defaultSettings(): ConfigSyncSettings {
 		excludedPaths: [],
 		pruneExtraneous: false,
 		backup: { enabled: true, keep: 10, scope: "full", deleteExtraneousOnRestore: false },
+		hubManifestKeep: 10,
+		hubManifestAutoPrune: false,
 		startupCheck: true,
 		updateNotifiedVersion: "",
 		autoPush: false,
