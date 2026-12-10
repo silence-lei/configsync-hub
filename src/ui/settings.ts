@@ -41,11 +41,6 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 		this.renderSettings();
 	}
 
-	/** Obsidian <1.13 的 imperative 入口，与新 update() 共用同一渲染函数 */
-	display(): void {
-		this.renderSettings();
-	}
-
 	private renderSettings(): void {
 		const { containerEl } = this;
 		containerEl.empty();

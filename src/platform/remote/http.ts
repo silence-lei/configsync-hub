@@ -24,7 +24,10 @@ export interface HttpResponse {
 
 async function globalFetch(): Promise<typeof fetch | null> {
 	try {
-		if (typeof window !== "undefined" && typeof window.fetch === "function") return window.fetch.bind(window) as typeof fetch;
+		if (typeof window !== "undefined" && typeof window.fetch === "function") {
+			// 用箭头函数包一层，避免把 window 的方法直接摘下来丢失 this
+			return (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => window.fetch(input, init);
+		}
 	} catch {
 		/* ignore */
 	}

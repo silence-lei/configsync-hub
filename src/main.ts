@@ -100,20 +100,20 @@ export default class ConfigSyncPlugin extends Plugin {
 	/* ------------------------------ 设置 ------------------------------ */
 
 	async loadSettings(): Promise<void> {
-		const loaded = (await this.loadData()) as Partial<ConfigSyncSettings> | null;
+		const data = ((await this.loadData()) as Partial<ConfigSyncSettings> | null) ?? {};
 		const base = defaultSettings();
 		this.settings = {
 			...base,
-			...(loaded ?? {}),
-			categories: { ...base.categories, ...(loaded?.categories ?? {}) },
-			backup: { ...base.backup, ...(loaded?.backup ?? {}) },
-			remote: { ...base.remote, ...(loaded?.remote ?? {}) },
-			targets: Array.isArray(loaded?.targets) ? loaded!.targets : [],
-			excludedPlugins: Array.isArray(loaded?.excludedPlugins) ? loaded!.excludedPlugins : [],
-			excludedPaths: Array.isArray(loaded?.excludedPaths) ? loaded!.excludedPaths : [],
-			remotes: Array.isArray(loaded?.remotes) ? loaded!.remotes : [],
-			pluginSelection: { ...(loaded?.pluginSelection ?? {}) },
-			pluginInventory: Array.isArray(loaded?.pluginInventory) ? loaded!.pluginInventory : [],
+			...data,
+			categories: { ...base.categories, ...(data.categories ?? {}) },
+			backup: { ...base.backup, ...(data.backup ?? {}) },
+			remote: { ...base.remote, ...(data.remote ?? {}) },
+			targets: Array.isArray(data.targets) ? data.targets : [],
+			excludedPlugins: Array.isArray(data.excludedPlugins) ? data.excludedPlugins : [],
+			excludedPaths: Array.isArray(data.excludedPaths) ? data.excludedPaths : [],
+			remotes: Array.isArray(data.remotes) ? data.remotes : [],
+			pluginSelection: { ...(data.pluginSelection ?? {}) },
+			pluginInventory: Array.isArray(data.pluginInventory) ? data.pluginInventory : [],
 		};
 		this.settings.schemaVersion = SETTINGS_SCHEMA_VERSION;
 		setDebugEnabled(this.settings.debugConsole === true);

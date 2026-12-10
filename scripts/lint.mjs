@@ -221,17 +221,22 @@ if (existsSync(cssPath)) {
 
 /* ---------------------------- 9. README 强制披露 ---------------------------- */
 
-const readmePath = join(ROOT, "README.md");
-if (existsSync(readmePath)) {
-	const readme = readFileSync(readmePath, "utf8");
-	if (usesNetwork() && !/网络|Network/i.test(readme)) {
-		fail(readmePath, "插件会发起网络请求，README 必须写明访问哪些服务、发送什么数据");
+// README.md 是英文主文档，README.zh.md 是中文版；两份都必须写清同样的两件事
+const readmes = ["README.md", "README.zh.md"]
+	.map((f) => join(ROOT, f))
+	.filter((p) => existsSync(p));
+
+if (!existsSync(join(ROOT, "README.md"))) {
+	fail(join(ROOT, "README.md"), "缺少 README.md");
+}
+for (const p of readmes) {
+	const readme = readFileSync(p, "utf8");
+	if (usesNetwork() && !/网络|network/i.test(readme)) {
+		fail(p, "插件会发起网络请求，README 必须写明访问哪些服务、发送什么数据");
 	}
-	if (!/vault\s*(之外|外)|vault 外部|outside the vault/i.test(readme)) {
-		fail(readmePath, "插件会读写 vault 之外的目录，README 必须披露");
+	if (!/vault\s*(之外|外)|vault 外部|outside (?:the )?(?:current )?vault/i.test(readme)) {
+		fail(p, "插件会读写 vault 之外的目录，README 必须披露");
 	}
-} else {
-	fail(readmePath, "缺少 README.md");
 }
 
 function usesNetwork() {
