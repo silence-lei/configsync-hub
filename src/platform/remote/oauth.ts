@@ -106,13 +106,15 @@ export async function authorize(client: OAuthClient): Promise<TokenResult> {
 	const port = client.redirectPort ?? 53682;
 	const verifier = randomString();
 	const challenge = sha256Base64Url(verifier);
-	const redirectUri = `http://127.0.0.1:${port}`;
+	const state = randomString(16);
+	const redirectUri = `http://127.0.0.1:${port}/callback`;
 
 	const params = new URLSearchParams();
 	params.set("client_id", client.clientId);
 	params.set("response_type", "code");
 	params.set("redirect_uri", redirectUri);
 	params.set("scope", client.scopes.join(" "));
+	params.set("state", state);
 	params.set("code_challenge", challenge);
 	params.set("code_challenge_method", "S256");
 	if (client.extraAuthParams) {
@@ -130,24 +132,41 @@ export async function authorize(client: OAuthClient): Promise<TokenResult> {
 			}
 			const err = requestUrl.searchParams.get("error");
 			const value = requestUrl.searchParams.get("code");
+			const returnedState = requestUrl.searchParams.get("state");
+			const closeServer = (): void => {
+				window.setTimeout(() => {
+					try {
+						server.close();
+					} catch {
+						/* ignore */
+					}
+				}, 300);
+			};
+			if (returnedState !== state) {
+				res.writeHead(400, { "content-type": "text/html; charset=utf-8" });
+				res.end("<h1>授权失败</h1><p>state 校验失败，请重新授权。</p>");
+				closeServer();
+				reject(new Error("授权回调 state 校验失败，请重新授权"));
+				return;
+			}
 			res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
 			res.end(
 				err
 					? `<h1>授权失败</h1><p>${err}</p><p>可以关闭这个页面了。</p>`
 					: `<h1>授权成功</h1><p>请回到 Obsidian 继续。</p><script>window.setTimeout(()=>window.close(),1500)</script>`
 			);
-			window.setTimeout(() => {
-				try {
-					server.close();
-				} catch {
-					/* ignore */
-				}
-			}, 300);
+			closeServer();
 			if (err) reject(new Error(`授权被拒绝：${err}`));
 			else if (value) resolve(value);
 			else reject(new Error("回调中没有拿到授权码"));
 		});
-		server.on("error", (e: Error) => reject(new Error(`无法启动本地回调服务（端口 ${port} 可能已被占用）: ${e.message}`)));
+		server.on("error", (e: Error) =>
+			reject(
+				new Error(
+					`无法启动本地回调服务（端口 ${port} 可能已被占用；请在设置中修改「重定向端口」并同步更新 OAuth 应用里注册的回调地址）: ${e.message}`
+				)
+			)
+		);
 		server.listen(port, "127.0.0.1", () => {
 			openBrowser(url);
 		});
@@ -185,6 +204,14 @@ export async function refresh(client: OAuthClient, refreshToken: string): Promis
 	const expiresIn = Number(json["expires_in"]);
 	if (Number.isFinite(expiresIn)) out.expiresAt = Date.now() + expiresIn * 1000;
 	return out;
+}
+
+/** 是否应在上次授权/刷新后按 expiresAt 主动刷新（提前 60 秒） */
+export function tokenExpiringSoon(options: Record<string, string>, skewMs = 60_000): boolean {
+	if (!options["refreshToken"]) return false;
+	const expiresAt = Number(options["expiresAt"]);
+	if (!Number.isFinite(expiresAt) || expiresAt <= 0) return false;
+	return Date.now() + skewMs >= expiresAt;
 }
 
 /** 用系统默认浏览器打开 URL（创建 OAuth 应用等引导页） */

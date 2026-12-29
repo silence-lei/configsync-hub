@@ -147,7 +147,7 @@ Requests are made only after you add and enable a remote in the Cloud sync tab:
 | Local folder / sync drive | No network requests | Local file writes only |
 
 - Only two files are uploaded: `configsync-hub.zip` and `configsync-hub.meta.json`. **No note content.**
-- Google Drive and OneDrive authorization starts a **temporary** HTTP listener on `127.0.0.1:53682` (configurable) and closes it as soon as the token is received.
+- Google Drive and OneDrive authorization starts a **temporary** HTTP listener on `127.0.0.1:53682` with callback path `/callback` (port configurable; register `http://127.0.0.1:<port>/callback` as the redirect URI) and closes it as soon as the token is received.
 - Credentials are stored in plain text in `data.json`. Avoid configuring them on shared machines.
 - **No telemetry, no analytics, no crash reporting.**
 - To go fully offline, disable or remove every cloud remote.

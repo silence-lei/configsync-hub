@@ -113,9 +113,10 @@ async function putFile(kind: GitHostKind, cfg: RemoteConfig, file: string, body:
 	};
 
 	if (kind === "gitlab") {
+		// GitLab 的 PUT 只更新已存在文件，首次创建必须用 POST（T04）
 		requireOk(
 			await http(fileUrl(kind, g, file), {
-				method: "PUT",
+				method: existing ? "PUT" : "POST",
 				headers,
 				body: JSON.stringify({
 					branch: g.branch,

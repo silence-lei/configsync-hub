@@ -142,6 +142,78 @@ test("Hub 备份与 compareVersions 版本比较", async () => {
 	assert.equal(compareVersions(undefined, "2026.10.13-1"), "remote-newer");
 });
 
+test("T01：版本比较按日期+序号数值，-9 与 -10 不反转", () => {
+	assert.equal(compareVersions("2026.12.25-9", "2026.12.25-10"), "remote-newer");
+	assert.equal(compareVersions("2026.12.25-10", "2026.12.25-9"), "local-newer");
+	assert.equal(compareVersions("2026.12.25-99", "2026.12.26-1"), "remote-newer");
+	assert.equal(compareVersions("2026.09.30-100", "2026.10.01-1"), "remote-newer");
+	assert.equal(compareVersions("2026.12.25-01", "2026.12.25-1"), "same");
+});
+
+test("T01：planRemote 使用数值版本比较（-9 与 -10）", async () => {
+	const fs = new MemoryFs();
+	seedHub(fs, "2026.12.25-9");
+	const t = new FakeTransport();
+	t.store = {
+		data: Buffer.alloc(0),
+		meta: { version: "2026.12.25-10", updatedAt: "2026-12-25T00:00:00.000Z", bytes: 0, fileCount: 0 },
+	};
+	const plan = await planRemote(fs, t, remoteCfg(), HUB);
+	assert.equal(plan.localVersion, "2026.12.25-9");
+	assert.equal(plan.comparison, "remote-newer");
+});
+
+test("T05：本地比远端新时普通拉取被拒绝，强制拉取才覆盖", async () => {
+	const fs = new MemoryFs();
+	seedHub(fs, "2026.10.13-1");
+	const t = new FakeTransport();
+	const cfg = remoteCfg();
+	await pushToRemote(fs, t, cfg, HUB);
+
+	// 本地改成更新的版本，远端还停留在 10.13-1
+	seedHub(fs, "2026.10.14-1");
+	const plan = await planRemote(fs, t, cfg, HUB);
+	assert.equal(plan.comparison, "local-newer");
+
+	await assert.rejects(() => pullFromRemote(fs, t, cfg, HUB, { backup: false }), /本地 Hub 版本/);
+	const manifest = JSON.parse(fs.read(path.join(HUB, "manifest.json")) ?? "{}") as { configVersion: string };
+	assert.equal(manifest.configVersion, "2026.10.14-1", "被拒绝的拉取不能改动本地 Hub");
+
+	const pulled = await pullFromRemote(fs, t, cfg, HUB, { backup: false, force: true });
+	assert.ok(pulled.written > 0);
+	const after = JSON.parse(fs.read(path.join(HUB, "manifest.json")) ?? "{}") as { configVersion: string };
+	assert.equal(after.configVersion, "2026.10.13-1", "强制拉取应覆盖为远端版本");
+});
+
+test("T03：快照大小与 meta 不一致时中止拉取", async () => {
+	const fs = new MemoryFs();
+	seedHub(fs, "2026.10.13-1");
+	const t = new FakeTransport();
+	const cfg = remoteCfg();
+	await pushToRemote(fs, t, cfg, HUB);
+	assert.ok(t.store);
+	t.store = {
+		data: t.store.data,
+		meta: { ...t.store.meta, version: "2026.10.13-2", bytes: t.store.data.length + 10 },
+	};
+	await assert.rejects(() => pullFromRemote(fs, t, cfg, HUB, { backup: false }), /快照大小与 meta 不一致/);
+});
+
+test("T06：打包 Hub 时单文件读失败会中止并报错", async () => {
+	class FailingFs extends MemoryFs {
+		failPath: string | null = null;
+		async readFile(p: string): Promise<Buffer> {
+			if (this.failPath && p === this.failPath) throw new Error("EACCES");
+			return super.readFile(p);
+		}
+	}
+	const fs = new FailingFs();
+	seedHub(fs);
+	fs.failPath = path.join(HUB, "config/hotkeys.json");
+	await assert.rejects(() => packHubSnapshot(fs, HUB), /打包 Hub 快照失败/);
+	await assert.rejects(() => backupHub(fs, HUB), /备份 Hub 失败/);
+});
+
 test("插件清单扫描：Hub + 当前库合并并按 id 排序，排除自身", async () => {
 	const fs = new MemoryFs();
 	fs.seed(path.join(HUB, "config/plugins/templater/manifest.json"), JSON.stringify({ id: "templater", name: "Templater", version: "2.0.0" }));

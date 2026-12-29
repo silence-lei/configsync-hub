@@ -8,7 +8,7 @@
 import { RemoteConfig, RemoteSnapshotMeta } from "../../core/types";
 import { RemoteTransport } from "../../core/remote/types";
 import { http, httpBuffer } from "./http";
-import { authorize, OAuthClient, refresh } from "./oauth";
+import { authorize, OAuthClient, refresh, tokenExpiringSoon } from "./oauth";
 import { SnapshotZipName } from "./consts";
 
 const AUTHORIZE_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
@@ -38,17 +38,23 @@ function contentUrl(cfg: RemoteConfig, name: string): string {
 
 async function withToken(cfg: RemoteConfig, fn: (token: string) => Promise<void>): Promise<void> {
 	const o = cfg.options ?? {};
-	const access = o["accessToken"];
-	if (!access) throw new Error("尚未授权，请先点击「连接 / 授权」");
+	if (!o["accessToken"]) throw new Error("尚未授权，请先点击「连接 / 授权」");
+	const refreshTokens = async (): Promise<string> => {
+		const tokens = await refresh(clientOf(cfg), o["refreshToken"]);
+		o["accessToken"] = tokens.accessToken;
+		if (tokens.refreshToken) o["refreshToken"] = tokens.refreshToken;
+		if (tokens.expiresAt) o["expiresAt"] = String(tokens.expiresAt);
+		else delete o["expiresAt"];
+		return tokens.accessToken;
+	};
+	let access = o["accessToken"];
+	if (tokenExpiringSoon(o)) access = await refreshTokens();
 	try {
 		await fn(access);
 	} catch (e) {
 		const msg = e instanceof Error ? e.message : String(e);
 		if (!/401|403/.test(msg) || !o["refreshToken"]) throw e;
-		const tokens = await refresh(clientOf(cfg), o["refreshToken"]);
-		o["accessToken"] = tokens.accessToken;
-		if (tokens.refreshToken) o["refreshToken"] = tokens.refreshToken;
-		await fn(tokens.accessToken);
+		await fn(await refreshTokens());
 	}
 }
 
@@ -119,5 +125,6 @@ export async function authorizeOneDrive(cfg: RemoteConfig): Promise<void> {
 	const tokens = await authorize(client);
 	cfg.options["accessToken"] = tokens.accessToken;
 	if (tokens.refreshToken) cfg.options["refreshToken"] = tokens.refreshToken;
+	if (tokens.expiresAt) cfg.options["expiresAt"] = String(tokens.expiresAt);
 	cfg.options["authorizedAt"] = new Date().toISOString();
 }

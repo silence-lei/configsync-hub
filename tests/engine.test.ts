@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { MemoryFs } from "./memoryFs";
 import { defaultSettings } from "../src/core/types";
 import { buildRuleSet } from "../src/core/rules";
-import { applyPlan, planSync, pushToHub, checkHub, vaultStatus, readVaultState, markVaultSynced, pruneHubManifestBackups } from "../src/core/engine";
+import { applyPlan, planSync, pushToHub, checkHub, vaultStatus, readVaultState, markVaultSynced, pruneHubManifestBackups, countHubManifestBackups } from "../src/core/engine";
 import { listBackups, restoreBackup } from "../src/core/backup";
 import { readZip } from "../src/core/zip";
 import { NullLogger } from "../src/core/logger";
@@ -278,4 +278,77 @@ test("Hub 健康检查", async () => {
 	const ok = await checkHub(fs, HUB);
 	assert.equal(ok.ok, true);
 	assert.equal(ok.manifest?.files.length, 8);
+});
+
+test("T06：单个 Hub 文件缺失时该库部分成功，其余文件继续写入", async () => {
+	const fs = new MemoryFs();
+	seedSource(fs);
+	seedTarget(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+
+	// 删掉 Hub 里一个文件，让对应写入失败
+	await fs.remove(path.join(HUB, "config/plugins/templater/main.js"));
+
+	const plan = await planSync(fs, { hubPath: HUB, targets: s.targets, rules, prune: false }, new NullLogger());
+	const report = await applyPlan(fs, plan, { hubPath: HUB, backup: s.backup, dryRun: false, rules, logger: new NullLogger() });
+
+	const res = report.results[0];
+	assert.equal(res.status, "partial");
+	assert.ok(res.written > 0, "其他文件应继续写入");
+	assert.ok(res.failedFiles?.some((f) => f.path === "plugins/templater/main.js"));
+	assert.equal(report.totals.failed, 1);
+	assert.equal(fs.has(path.join(TARGET, ".obsidian/plugins/templater/main.js")), false);
+	assert.equal(fs.has(path.join(TARGET, ".obsidian/hotkeys.json")), true, "无关文件不应被拖累");
+	const state = await readVaultState(fs, TARGET);
+	assert.equal(state.lastSyncVersion, undefined, "部分成功不应标记为该版本已同步");
+});
+
+test("T06：删除失败会记入失败明细而不是静默成功", async () => {
+	class DeleteFailFs extends MemoryFs {
+		failRemove: string | null = null;
+		async remove(p: string): Promise<void> {
+			if (this.failRemove && p === this.failRemove) throw new Error("EACCES");
+			return super.remove(p);
+		}
+	}
+	const fs = new DeleteFailFs();
+	seedSource(fs);
+	seedTarget(fs);
+	fs.seed(path.join(TARGET, ".obsidian/snippets/old.css"), ".old{}");
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+
+	const plan = await planSync(fs, { hubPath: HUB, targets: s.targets, rules, prune: true }, new NullLogger());
+	fs.failRemove = path.join(TARGET, ".obsidian/snippets/old.css");
+	const report = await applyPlan(fs, plan, { hubPath: HUB, backup: s.backup, dryRun: false, rules, logger: new NullLogger() });
+
+	const res = report.results[0];
+	assert.equal(res.status, "partial");
+	assert.ok(res.failedFiles?.some((f) => f.path === "snippets/old.css"));
+	assert.equal(fs.has(path.join(TARGET, ".obsidian/snippets/old.css")), true);
+});
+
+test("T07：内容未变时推送不推进版本也不归档；有变更才递增", async () => {
+	const fs = new MemoryFs();
+	seedSource(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	assert.equal(defaultSettings().hubManifestAutoPrune, true, "默认应开启历史自动清理");
+
+	const p1 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	assert.equal(p1.configVersion.split("-")[1], "1");
+	assert.equal(await countHubManifestBackups(fs, HUB), 0);
+
+	const p2 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	assert.equal(p2.configVersion, p1.configVersion, "内容未变不应推进版本");
+	assert.equal(p2.copied, 0);
+	assert.equal(await countHubManifestBackups(fs, HUB), 0, "内容未变不应归档旧 manifest");
+
+	fs.seed(path.join(SOURCE, ".obsidian/hotkeys.json"), JSON.stringify({ a: 2 }));
+	const p3 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	assert.notEqual(p3.configVersion, p1.configVersion);
+	assert.equal(await countHubManifestBackups(fs, HUB), 1);
 });

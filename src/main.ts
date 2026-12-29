@@ -12,7 +12,7 @@ import { moment, Notice, Platform, Plugin } from "obsidian";
 import { ConfigSyncSettings, defaultSettings, PluginInventoryItem, RemoteConfig, SETTINGS_SCHEMA_VERSION, VaultTarget } from "./core/types";
 import { FsApi } from "./core/fs";
 import { RuleSet, buildRuleSet } from "./core/rules";
-import { SyncPlan, applyPlan, checkHub, markVaultSynced, planSync, pruneHubManifestBackups, pushToHub, readVaultState, SyncReport, VaultSyncStatus } from "./core/engine";
+import { countHubManifestBackups, SyncPlan, applyPlan, checkHub, markVaultSynced, planSync, pruneHubManifestBackups, pushToHub, readVaultState, SyncReport, VaultSyncStatus } from "./core/engine";
 import {
 	BackupInfo,
 	createVaultBackup,
@@ -290,9 +290,7 @@ export default class ConfigSyncPlugin extends Plugin {
 			await markVaultSynced(this.fs, { vaultPath, configVersion: res.configVersion }, this.logger);
 			this.settings.updateNotifiedVersion = res.configVersion;
 			await this.saveSettings();
-			if (this.settings.hubManifestAutoPrune) {
-				await pruneHubManifestBackups(this.fs, this.hubPath, this.settings.hubManifestKeep, this.logger);
-			}
+			await this.autoPruneHubHistory();
 			this.invalidateStatus();
 			this.refreshSettingsView();
 		} catch (e) {
@@ -317,15 +315,30 @@ export default class ConfigSyncPlugin extends Plugin {
 			await markVaultSynced(this.fs, { vaultPath, configVersion: res.configVersion }, this.logger);
 			this.settings.updateNotifiedVersion = res.configVersion;
 			await this.saveSettings();
-			if (this.settings.hubManifestAutoPrune) {
-				await pruneHubManifestBackups(this.fs, this.hubPath, this.settings.hubManifestKeep, this.logger);
-			}
+			await this.autoPruneHubHistory();
 			this.lastConfigSignature = this.configSignature(vaultPath);
 			this.invalidateStatus();
 			this.refreshSettingsView();
 			if (this.settings.remote.autoPushAfterHubPush) await this.pushAllRemotes();
 		} catch (e) {
 			new Notice(this.errMsg(e));
+		}
+	}
+
+	/**
+	 * 推送后的 Hub 历史清理（T07）：
+	 * - 开启 autoPrune：按保留份数清理；
+	 * - 关闭 autoPrune：仍设硬上限 2×保留份数，超过时兜底清理，避免 backups 无界增长。
+	 */
+	private async autoPruneHubHistory(): Promise<void> {
+		const keep = this.settings.hubManifestKeep > 0 ? this.settings.hubManifestKeep : 10;
+		if (this.settings.hubManifestAutoPrune) {
+			await pruneHubManifestBackups(this.fs, this.hubPath, keep, this.logger);
+			return;
+		}
+		const count = await countHubManifestBackups(this.fs, this.hubPath);
+		if (count > keep * 2) {
+			await pruneHubManifestBackups(this.fs, this.hubPath, keep, this.logger);
 		}
 	}
 
@@ -850,9 +863,10 @@ export default class ConfigSyncPlugin extends Plugin {
 		if (!vaultPath) return "";
 		const configDir = vaultConfigDir(vaultPath);
 		if (!existsSync(configDir)) return "";
+		const rules = this.rules();
 		let count = 0;
 		let maxMtime = 0;
-		const walk = (dir: string): void => {
+		const walk = (dir: string, prefix: string): void => {
 			let names: string[];
 			try {
 				names = readdirSync(dir);
@@ -862,6 +876,7 @@ export default class ConfigSyncPlugin extends Plugin {
 			for (const name of names) {
 				if (name === "configsync-hub" || name === "configsync-hub-backups" || name === ".git") continue;
 				const abs = path.join(dir, name);
+				const rel = prefix ? `${prefix}/${name}` : name;
 				let st;
 				try {
 					st = statSync(abs);
@@ -869,14 +884,16 @@ export default class ConfigSyncPlugin extends Plugin {
 					continue;
 				}
 				if (st.isDirectory()) {
-					walk(abs);
-				} else {
-					count++;
-					if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+					walk(abs, rel);
+					continue;
 				}
+				// 只统计真正参与同步的文件，避免 workspace*.json 等未同步文件频繁触发空推送（T07）
+				if (!rules.isSynced(rel)) continue;
+				count++;
+				if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
 			}
 		};
-		walk(configDir);
+		walk(configDir, "");
 		return `${count}:${maxMtime}`;
 	}
 

@@ -9,7 +9,7 @@ import { FsApi, readJson, writeJson } from "./fs";
 import { sha256 } from "./hash";
 import { hubBackupDir, hubConfigDir, OBSIDIAN_DIR, relToAbs, SELF_DIR_LIST, vaultConfigDir, vaultStatePath } from "./paths";
 import { createManifest, loadHubManifest, manifestToMap, saveHubManifest } from "./manifest";
-import { LocalFileInfo, PlanSummary, planVault, VaultPlan } from "./planner";
+import { LocalFileInfo, PlannedFile, PlanSummary, planVault, VaultPlan } from "./planner";
 import { createVaultBackup, pruneBackups } from "./backup";
 import { Logger, NullLogger } from "./logger";
 import { BackupPolicy, FileEntry, FileFingerprint, HubManifest, VaultSyncState, VaultTarget } from "./types";
@@ -103,6 +103,17 @@ export interface PushResult {
 	configVersion: string;
 }
 
+/** 判断两次扫描的文件集合（路径 + 内容哈希）是否完全一致 */
+function isSameManifestContent(prevFiles: FileEntry[], nextEntries: FileEntry[]): boolean {
+	if (prevFiles.length !== nextEntries.length) return false;
+	const prev = new Map<string, string>();
+	for (const f of prevFiles) prev.set(f.path, f.sha256);
+	for (const f of nextEntries) {
+		if (prev.get(f.path) !== f.sha256) return false;
+	}
+	return true;
+}
+
 export async function pushToHub(
 	fs: FsApi,
 	opts: { hubPath: string; sourceVaultPath: string; rules: RuleSet; sourceVaultName?: string; now?: Date },
@@ -121,6 +132,7 @@ export async function pushToHub(
 	const prevMap = prev ? manifestToMap(prev) : new Map<string, FileEntry>();
 
 	const scan = await scanConfigDir(fs, sourceDir, rules, undefined, logger);
+	const contentUnchanged = prev ? isSameManifestContent(prev.files, scan.entries) : false;
 
 	let copied = 0;
 	let skipped = 0;
@@ -136,6 +148,12 @@ export async function pushToHub(
 		await fs.mkdirp(path.dirname(dest));
 		await fs.writeFileAtomic(dest, data);
 		copied++;
+	}
+
+	if (prev && contentUnchanged) {
+		// 内容与上一版完全一致：不推进版本、不归档旧 manifest，避免空版本膨胀（T07）
+		logger.info(`内容未变化（${scan.entries.length} 个文件），保持版本 ${prev.configVersion}`);
+		return { manifest: prev, copied, skipped, configVersion: prev.configVersion };
 	}
 
 	await annotatePluginVersions(fs, configDir, scan.entries);
@@ -199,6 +217,25 @@ export async function pruneHubManifestBackups(
 	return removed;
 }
 
+/** 统计 Hub/backups 里历史 manifest 的份数（用于超出保护上限时的兜底清理） */
+export async function countHubManifestBackups(fs: FsApi, hubPath: string): Promise<number> {
+	const dir = hubBackupDir(hubPath);
+	if (!(await fs.exists(dir))) return 0;
+	let names: string[];
+	try {
+		names = await fs.readdir(dir);
+	} catch {
+		return 0;
+	}
+	let count = 0;
+	for (const name of names) {
+		if (!name.startsWith("manifest-") || !name.endsWith(".json")) continue;
+		const st = await fs.stat(path.join(dir, name));
+		if (st && st.isFile) count++;
+	}
+	return count;
+}
+
 /* ---------------------------- 生成计划 ---------------------------- */
 
 export interface SyncPlan {
@@ -247,7 +284,12 @@ export async function planSync(
 
 /* ---------------------------- 执行计划 ---------------------------- */
 
-export type VaultResultStatus = "success" | "failed" | "skipped" | "dry-run";
+export type VaultResultStatus = "success" | "failed" | "skipped" | "dry-run" | "partial";
+
+export interface FileFailure {
+	path: string;
+	error: string;
+}
 
 export interface VaultResult {
 	vaultPath: string;
@@ -257,6 +299,8 @@ export interface VaultResult {
 	error?: string;
 	backupPath?: string | null;
 	written: number;
+	/** 逐文件失败明细（部分成功 / 失败时提供，T06） */
+	failedFiles?: FileFailure[];
 }
 
 export interface SyncReport {
@@ -306,11 +350,11 @@ export async function applyPlan(fs: FsApi, plan: SyncPlan, opts: ApplyOptions): 
 			continue;
 		}
 
-		try {
-			const configDir = vaultConfigDir(vp.vaultPath);
-			const affected = vp.changes.filter((c) => c.action !== "skip").map((c) => c.path);
+		const configDir = vaultConfigDir(vp.vaultPath);
+		const affected = vp.changes.filter((c) => c.action !== "skip").map((c) => c.path);
 
-			let backupPath: string | null = null;
+		let backupPath: string | null = null;
+		try {
 			if (opts.backup.enabled) {
 				backupPath = await createVaultBackup(fs, {
 					vaultPath: vp.vaultPath,
@@ -322,44 +366,71 @@ export async function applyPlan(fs: FsApi, plan: SyncPlan, opts: ApplyOptions): 
 				});
 				if (backupPath) logger.info(`[${vp.vaultName}] 已备份：${backupPath}`);
 			}
+		} catch (e) {
+			const message = `备份失败：${e instanceof Error ? e.message : String(e)}`;
+			results.push({ vaultPath: vp.vaultPath, vaultName: vp.vaultName, status: "failed", summary, error: message, written: 0 });
+			logger.error(`[${vp.vaultName}] ${message}`);
+			continue;
+		}
 
-			let written = 0;
-			for (const change of vp.changes) {
-				if (change.action === "skip") continue;
+		// 单文件失败不拖垮整库：逐个文件隔离，结束后汇总为 partial / failed（T06）
+		const failedFiles: FileFailure[] = [];
+		const applied: PlannedFile[] = [];
+		let written = 0;
+		for (const change of vp.changes) {
+			if (change.action === "skip") continue;
+			try {
 				const abs = relToAbs(configDir, change.path);
 				if (change.action === "delete") {
-					try {
-						await fs.remove(abs);
-						written++;
-					} catch (e) {
-						logger.warn(`[${vp.vaultName}] 删除失败 ${change.path}: ${String(e)}`);
-					}
-					continue;
+					await fs.remove(abs);
+				} else {
+					const data = await fs.readFile(relToAbs(hubDir, change.path));
+					await fs.mkdirp(path.dirname(abs));
+					await fs.writeFileAtomic(abs, data);
 				}
-				const data = await fs.readFile(relToAbs(hubDir, change.path));
-				await fs.mkdirp(path.dirname(abs));
-				await fs.writeFileAtomic(abs, data);
 				written++;
-				logger.debug(`[${vp.vaultName}] ${change.action === "create" ? "新增" : "更新"} ${change.path}`);
+				applied.push(change);
+				if (change.action !== "delete") {
+					logger.debug(`[${vp.vaultName}] ${change.action === "create" ? "新增" : "更新"} ${change.path}`);
+				}
+			} catch (e) {
+				const message = e instanceof Error ? e.message : String(e);
+				failedFiles.push({ path: change.path, error: message });
+				logger.warn(`[${vp.vaultName}] ${change.action === "delete" ? "删除" : "写入"}失败 ${change.path}: ${message}`);
 			}
+		}
 
-			await updateVaultState(fs, vp.vaultPath, vp, plan, logger);
-
-			if (opts.backup.enabled) await pruneBackups(fs, vp.vaultPath, opts.backup.keep);
-
-			results.push({
-				vaultPath: vp.vaultPath,
-				vaultName: vp.vaultName,
-				status: "success",
-				summary,
-				written,
-				...(backupPath !== null ? { backupPath } : {}),
-			});
-			logger.info(`[${vp.vaultName}] 同步完成：新增 ${summary.create}、更新 ${summary.update}、删除 ${summary.delete}`);
+		const complete = failedFiles.length === 0;
+		try {
+			await updateVaultState(fs, vp.vaultPath, applied, plan, complete);
 		} catch (e) {
-			const message = String(e);
-			results.push({ vaultPath: vp.vaultPath, vaultName: vp.vaultName, status: "failed", summary, error: message, written: 0 });
-			logger.error(`[${vp.vaultName}] 同步失败：${message}`);
+			const message = e instanceof Error ? e.message : String(e);
+			failedFiles.push({ path: "configsync-hub/state.json", error: `写入状态文件失败：${message}` });
+			logger.warn(`[${vp.vaultName}] 写入状态文件失败 ${message}`);
+		}
+
+		if (opts.backup.enabled) {
+			try {
+				await pruneBackups(fs, vp.vaultPath, opts.backup.keep);
+			} catch (e) {
+				logger.warn(`[${vp.vaultName}] 清理旧备份失败：${String(e)}`);
+			}
+		}
+
+		const status: VaultResultStatus = failedFiles.length === 0 ? "success" : written > 0 ? "partial" : "failed";
+		results.push({
+			vaultPath: vp.vaultPath,
+			vaultName: vp.vaultName,
+			status,
+			summary,
+			written,
+			...(backupPath !== null ? { backupPath } : {}),
+			...(failedFiles.length ? { failedFiles } : {}),
+		});
+		if (failedFiles.length) {
+			logger.error(`[${vp.vaultName}] 同步未完全成功：${failedFiles.length} 个文件失败，成功 ${written} 个`);
+		} else {
+			logger.info(`[${vp.vaultName}] 同步完成：新增 ${summary.create}、更新 ${summary.update}、删除 ${summary.delete}`);
 		}
 	}
 
@@ -367,7 +438,7 @@ export async function applyPlan(fs: FsApi, plan: SyncPlan, opts: ApplyOptions): 
 	const totals = { success: 0, failed: 0, skipped: 0, filesWritten: 0 };
 	for (const r of results) {
 		if (r.status === "success") totals.success++;
-		else if (r.status === "failed") totals.failed++;
+		else if (r.status === "failed" || r.status === "partial") totals.failed++;
 		else if (r.status === "skipped") totals.skipped++;
 		totals.filesWritten += r.written;
 	}
@@ -383,13 +454,20 @@ export async function applyPlan(fs: FsApi, plan: SyncPlan, opts: ApplyOptions): 
 	};
 }
 
-async function updateVaultState(fs: FsApi, vaultPath: string, vp: VaultPlan, plan: SyncPlan, logger: Logger): Promise<void> {
+async function updateVaultState(
+	fs: FsApi,
+	vaultPath: string,
+	applied: PlannedFile[],
+	plan: SyncPlan,
+	complete: boolean
+): Promise<void> {
+	if (!applied.length && !complete) return;
 	const statePath = vaultStatePath(vaultPath);
 	const state: VaultSyncState =
 		(await readJson<VaultSyncState>(fs, statePath)) ?? { fileFingerprints: {} };
 	const configDir = vaultConfigDir(vaultPath);
 
-	for (const change of vp.changes) {
+	for (const change of applied) {
 		if (change.action === "delete") {
 			delete state.fileFingerprints[change.path];
 			continue;
@@ -410,13 +488,9 @@ async function updateVaultState(fs: FsApi, vaultPath: string, vp: VaultPlan, pla
 	}
 
 	state.lastSyncAt = new Date().toISOString();
-	state.lastSyncVersion = plan.configVersion;
-	try {
-		await fs.mkdirp(path.dirname(statePath));
-		await writeJson(fs, statePath, state);
-	} catch (e) {
-		logger.warn(`写入状态文件失败 ${statePath}: ${String(e)}`);
-	}
+	if (complete) state.lastSyncVersion = plan.configVersion;
+	await fs.mkdirp(path.dirname(statePath));
+	await writeJson(fs, statePath, state);
 }
 
 /** 读取某个 vault 的同步状态（不存在时返回空状态） */

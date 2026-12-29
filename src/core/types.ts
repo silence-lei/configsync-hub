@@ -204,7 +204,7 @@ export function defaultSettings(): ConfigSyncSettings {
 		pruneExtraneous: false,
 		backup: { enabled: true, keep: 10, scope: "full", deleteExtraneousOnRestore: false },
 		hubManifestKeep: 10,
-		hubManifestAutoPrune: false,
+		hubManifestAutoPrune: true,
 		startupCheck: true,
 		updateNotifiedVersion: "",
 		autoPush: false,

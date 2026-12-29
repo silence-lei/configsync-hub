@@ -135,6 +135,12 @@ export class ResultModal extends Modal {
 				text: `+${res.summary.create} ~${res.summary.update} -${res.summary.delete} =${res.summary.skip}`,
 			});
 			if (res.error) body.createDiv({ text: res.error, cls: "configsync-hub-error" });
+			if (res.failedFiles?.length) {
+				const failEl = body.createDiv({ cls: "configsync-hub-error" });
+				for (const f of res.failedFiles) {
+					failEl.createDiv({ text: `✗ ${f.path}：${f.error}` });
+				}
+			}
 			if (res.backupPath) body.createDiv({ text: res.backupPath, cls: "configsync-hub-muted" });
 		}
 	}
@@ -146,6 +152,7 @@ export class ResultModal extends Modal {
 
 function statusIcon(status: VaultResult["status"]): string {
 	if (status === "success") return "✓";
+	if (status === "partial") return "!";
 	if (status === "failed") return "✗";
 	if (status === "dry-run") return "◦";
 	return "=";
