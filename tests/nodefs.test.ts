@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, utimesSync } from "node:fs";
 import * as path from "node:path";
 
-import { nodeFs } from "../src/platform/nodeFs";
+import { cleanupStaleTempFiles, nodeFs } from "../src/platform/nodeFs";
 import { buildRuleSet } from "../src/core/rules";
 import { defaultSettings } from "../src/core/types";
 import { applyPlan, planSync, pushToHub } from "../src/core/engine";
@@ -65,6 +65,29 @@ test("真实文件系统端到端：初始化 Hub → 同步 → 备份", async 
 		// 二次同步应当全部跳过（增量）
 		const plan2 = await planSync(nodeFs, { hubPath: hub, targets: s.targets, rules, prune: false }, new NullLogger());
 		assert.equal(plan2.plans[0].summary.create + plan2.plans[0].summary.update, 0);
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("T18：启动清理过期 .cstmp 临时文件，最近的不删", async () => {
+	mkdirSync(path.join(__dirname, "..", ".tmp-test"), { recursive: true });
+	const root = mkdtempSync(path.join(__dirname, "..", ".tmp-test", "cstmp-"));
+	try {
+		const oldFile = path.join(root, "a.json.cstmp-1-abc");
+		const freshFile = path.join(root, "b.json.cstmp-2-def");
+		const keepFile = path.join(root, "keep.json");
+		writeFileSync(oldFile, "old", "utf8");
+		writeFileSync(freshFile, "fresh", "utf8");
+		writeFileSync(keepFile, "{}", "utf8");
+		const twoDaysAgo = new Date(Date.now() - 2 * 24 * 60 * 60 * 1000);
+		utimesSync(oldFile, twoDaysAgo, twoDaysAgo);
+
+		const removed = await cleanupStaleTempFiles(root, 24 * 60 * 60 * 1000);
+		assert.equal(removed, 1);
+		assert.equal(existsSync(oldFile), false, "过期临时文件应被清理");
+		assert.equal(existsSync(freshFile), true, "刚写入的临时文件不能删");
+		assert.equal(existsSync(keepFile), true, "普通文件不能删");
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

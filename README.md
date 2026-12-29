@@ -108,7 +108,7 @@ Usage: `Settings → ConfigSync Hub → Cloud sync` → add a remote → enter c
 - "Check cloud on startup" and "Push to cloud after pushing to Hub" are both off by default.
 - Before pulling, the local Hub is archived to `<Hub>/remote-backups/` (latest 5 kept).
 - If the version matches, pulling does nothing. Use "Force pull (ignore version)" when the local Hub was damaged without a version bump.
-- ⚠️ Credentials are stored in plain text in the plugin's `data.json`. Do not configure them on an untrusted machine.
+- ⚠️ Credentials are encrypted with the OS secure storage (Electron `safeStorage`) before being written to the plugin's `data.json`; if unavailable they are encrypted with a machine-bound key (re-authorize after moving machines). Do not configure them on a shared or untrusted machine.
 
 ---
 
@@ -148,7 +148,7 @@ Requests are made only after you add and enable a remote in the Cloud sync tab:
 
 - Only two files are uploaded: `configsync-hub.zip` and `configsync-hub.meta.json`. **No note content.**
 - Google Drive and OneDrive authorization starts a **temporary** HTTP listener on `127.0.0.1:53682` with callback path `/callback` (port configurable; register `http://127.0.0.1:<port>/callback` as the redirect URI) and closes it as soon as the token is received.
-- Credentials are stored in plain text in `data.json`. Avoid configuring them on shared machines.
+- Credentials are encrypted with the OS secure storage (Electron `safeStorage`) before being stored in `data.json`; if unavailable a machine-bound key is used (re-authorize after moving machines). Avoid configuring them on shared machines.
 - **No telemetry, no analytics, no crash reporting.**
 - To go fully offline, disable or remove every cloud remote.
 

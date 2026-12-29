@@ -107,7 +107,7 @@ Hub 本身是本地目录，要在多台设备之间保持一致，就把它打�
 - `启动时检查云端更新`、`推送到 Hub 后自动同步云端` 两个自动开关默认关闭；
 - 拉取前会先把本地 Hub 打包备份到 `<Hub>/remote-backups/`（保留最近 5 份）；
 - 版本一致时拉取是空操作；若本地 Hub 被改坏但版本号没变，用远端弹窗里的「强制拉取（忽略版本）」；
-- ⚠️ 凭据以明文保存在插件的 `data.json` 里，不要在不受信任的设备上配置。
+- ⚠️ 凭据使用系统安全存储（Electron safeStorage）加密后保存在插件的 `data.json` 里；系统不支持时改用本机密钥加密（换机后需重新授权）。不要在共享或不受信任的设备上配置。
 
 ---
 
@@ -147,7 +147,7 @@ Hub 本身是本地目录，要在多台设备之间保持一致，就把它打�
 
 - 上传内容只有两个文件：`configsync-hub.zip`（Hub 的 `config/` + `manifest.json`）与 `configsync-hub.meta.json`，**不含笔记正文**；
 - Google Drive / OneDrive 授权时会在本机 `127.0.0.1:53682` 的 `/callback` 路径（端口可在远端配置里改，重定向 URI 需注册为 `http://127.0.0.1:<port>/callback`）起一个**临时** HTTP 服务接收 OAuth 回调，拿到 token 后立即关闭；
-- 凭据（token、WebDAV 密码、OAuth refresh token）以**明文**保存在插件的 `data.json` 里，请勿在不受信任的设备上配置；
+- 凭据（token、WebDAV 密码、OAuth refresh token）经系统安全存储（Electron `safeStorage`）加密后写入插件的 `data.json`，系统不支持时改用本机密钥加密（换机后需重新授权），请勿在不受信任的设备上配置；
 - **没有遥测、没有统计、没有崩溃上报**；
 - 想彻底断网：把「云同步」里的远端全部禁用或删除即可。
 

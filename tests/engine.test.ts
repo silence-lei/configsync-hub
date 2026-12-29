@@ -9,6 +9,7 @@ import { applyPlan, planSync, pushToHub, checkHub, vaultStatus, readVaultState, 
 import { listBackups, restoreBackup } from "../src/core/backup";
 import { readZip } from "../src/core/zip";
 import { NullLogger } from "../src/core/logger";
+import { ConfigSyncError } from "../src/core/errors";
 
 const SOURCE = "/vaults/master";
 const TARGET = "/vaults/notes";
@@ -351,4 +352,41 @@ test("T07：内容未变时推送不推进版本也不归档；有变更才递�
 	const p3 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
 	assert.notEqual(p3.configVersion, p1.configVersion);
 	assert.equal(await countHubManifestBackups(fs, HUB), 1);
+});
+
+test("T08：推送复用上一版 manifest 指纹，未变更文件不再读盘", async () => {
+	class FailingReadFs extends MemoryFs {
+		failPath: string | null = null;
+		async readFile(p: string): Promise<Buffer> {
+			if (this.failPath && p === this.failPath) throw new Error("EACCES");
+			return super.readFile(p);
+		}
+	}
+	const fs = new FailingReadFs();
+	seedSource(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	const p1 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	// 第二次推送时把源库某个未变更文件设为“读不了”：命中指纹快速通道就不该去读它
+	fs.failPath = path.join(SOURCE, ".obsidian/hotkeys.json");
+	const p2 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	assert.equal(p2.configVersion, p1.configVersion);
+	assert.equal(p2.copied, 0);
+});
+
+test("T14：核心错误携带可翻译错误码", async () => {
+	const fs = new MemoryFs();
+	seedSource(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	await assert.rejects(
+		() => pushToHub(fs, { hubPath: "", sourceVaultPath: SOURCE, rules }, new NullLogger()),
+		(e: unknown) => e instanceof ConfigSyncError && e.code === "err.hubNotSet"
+	);
+	await assert.rejects(
+		() => planSync(fs, { hubPath: "/empty-hub", targets: s.targets, rules, prune: false }, new NullLogger()),
+		(e: unknown) => e instanceof ConfigSyncError && e.code === "err.manifestInvalid"
+	);
+	const health = await checkHub(fs, "/empty-hub");
+	assert.equal(health.key, "hub.health.dirMissing");
 });

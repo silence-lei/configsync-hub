@@ -14,6 +14,7 @@ import { createVaultBackup, pruneBackups } from "./backup";
 import { Logger, NullLogger } from "./logger";
 import { BackupPolicy, FileEntry, FileFingerprint, HubManifest, VaultSyncState, VaultTarget } from "./types";
 import { normalizeRel, RuleSet } from "./rules";
+import { ConfigSyncError, csError } from "./errors";
 
 /* ------------------------------ 扫描 ------------------------------ */
 
@@ -58,7 +59,9 @@ export async function scanConfigDir(
 
 			const prior = known ? known[rel] : undefined;
 			let hash: string;
-			if (prior && prior.s === st.size && prior.m === st.mtimeMs) {
+			// manifest 里的 mtime 是 ISO 字符串（毫秒精度，可能被截断小数），
+			// 两种取整都算命中快速通道（T08）
+			if (prior && prior.s === st.size && (prior.m === st.mtimeMs || prior.m === Math.trunc(st.mtimeMs))) {
 				hash = prior.h;
 			} else {
 				const data = await fs.readFile(abs);
@@ -103,6 +106,14 @@ export interface PushResult {
 	configVersion: string;
 }
 
+function manifestFingerprints(manifest: HubManifest): Record<string, FileFingerprint> {
+	const out: Record<string, FileFingerprint> = {};
+	for (const f of manifest.files) {
+		out[f.path] = { h: f.sha256, s: f.size, m: Date.parse(f.mtime) || 0 };
+	}
+	return out;
+}
+
 /** 判断两次扫描的文件集合（路径 + 内容哈希）是否完全一致 */
 function isSameManifestContent(prevFiles: FileEntry[], nextEntries: FileEntry[]): boolean {
 	if (prevFiles.length !== nextEntries.length) return false;
@@ -120,9 +131,11 @@ export async function pushToHub(
 	logger: Logger = new NullLogger()
 ): Promise<PushResult> {
 	const { hubPath, sourceVaultPath, rules } = opts;
-	if (!hubPath) throw new Error("未设置 Hub 目录");
+	if (!hubPath) throw csError("err.hubNotSet", "未设置 Hub 目录");
 	const sourceDir = vaultConfigDir(sourceVaultPath);
-	if (!(await fs.exists(sourceDir))) throw new Error(`源库没有 ${OBSIDIAN_DIR} 目录：${sourceVaultPath}`);
+	if (!(await fs.exists(sourceDir))) {
+		throw csError("err.sourceNoConfig", `源库没有 ${OBSIDIAN_DIR} 目录：${sourceVaultPath}`, { path: sourceVaultPath });
+	}
 
 	await fs.mkdirp(hubPath);
 	const configDir = hubConfigDir(hubPath);
@@ -131,7 +144,9 @@ export async function pushToHub(
 	const prev = await loadHubManifest(fs, hubPath);
 	const prevMap = prev ? manifestToMap(prev) : new Map<string, FileEntry>();
 
-	const scan = await scanConfigDir(fs, sourceDir, rules, undefined, logger);
+	// 用上一版 manifest 的指纹走 size+mtime 快速通道，避免每次推送全量哈希（T08）
+	const known = prev ? manifestFingerprints(prev) : undefined;
+	const scan = await scanConfigDir(fs, sourceDir, rules, known, logger);
 	const contentUnchanged = prev ? isSameManifestContent(prev.files, scan.entries) : false;
 
 	let copied = 0;
@@ -251,7 +266,7 @@ export async function planSync(
 	logger: Logger = new NullLogger()
 ): Promise<SyncPlan> {
 	const manifest = await loadHubManifest(fs, opts.hubPath);
-	if (!manifest) throw new Error("Hub 中没有有效的 manifest.json，请先初始化 Hub");
+	if (!manifest) throw csError("err.manifestInvalid", "Hub 中没有有效的 manifest.json，请先初始化 Hub");
 
 	const hubFiles = new Map<string, FileEntry>();
 	for (const f of manifest.files) {
@@ -268,7 +283,7 @@ export async function planSync(
 				vaultName: target.name,
 				changes: [],
 				summary: { create: 0, update: 0, delete: 0, skip: 0, bytes: 0 },
-				error: `目录不存在或不是 Obsidian vault（缺少 ${OBSIDIAN_DIR}）`,
+				error: "err.vaultNotObsidian",
 			});
 			continue;
 		}
@@ -289,6 +304,14 @@ export type VaultResultStatus = "success" | "failed" | "skipped" | "dry-run" | "
 export interface FileFailure {
 	path: string;
 	error: string;
+	/** 可翻译错误码与参数（T14） */
+	code?: string;
+	params?: Record<string, string>;
+}
+
+function describeError(e: unknown): { message: string; code?: string; params?: Record<string, string> } {
+	if (e instanceof ConfigSyncError) return { message: e.message, code: e.code, params: e.params };
+	return { message: e instanceof Error ? e.message : String(e) };
 }
 
 export interface VaultResult {
@@ -297,6 +320,8 @@ export interface VaultResult {
 	status: VaultResultStatus;
 	summary: PlanSummary;
 	error?: string;
+	errorCode?: string;
+	errorParams?: Record<string, string>;
 	backupPath?: string | null;
 	written: number;
 	/** 逐文件失败明细（部分成功 / 失败时提供，T06） */
@@ -334,7 +359,15 @@ export async function applyPlan(fs: FsApi, plan: SyncPlan, opts: ApplyOptions): 
 		const toDelete = summary.delete;
 
 		if (vp.error) {
-			results.push({ vaultPath: vp.vaultPath, vaultName: vp.vaultName, status: "failed", summary, error: vp.error, written: 0 });
+			results.push({
+				vaultPath: vp.vaultPath,
+				vaultName: vp.vaultName,
+				status: "failed",
+				summary,
+				error: vp.error,
+				errorCode: vp.error,
+				written: 0,
+			});
 			logger.error(`[${vp.vaultName}] ${vp.error}`);
 			continue;
 		}
@@ -367,8 +400,18 @@ export async function applyPlan(fs: FsApi, plan: SyncPlan, opts: ApplyOptions): 
 				if (backupPath) logger.info(`[${vp.vaultName}] 已备份：${backupPath}`);
 			}
 		} catch (e) {
-			const message = `备份失败：${e instanceof Error ? e.message : String(e)}`;
-			results.push({ vaultPath: vp.vaultPath, vaultName: vp.vaultName, status: "failed", summary, error: message, written: 0 });
+			const info = describeError(e);
+			const message = `备份失败：${info.message}`;
+			results.push({
+				vaultPath: vp.vaultPath,
+				vaultName: vp.vaultName,
+				status: "failed",
+				summary,
+				error: message,
+				errorCode: "err.backupFailed",
+				errorParams: { detail: info.message },
+				written: 0,
+			});
 			logger.error(`[${vp.vaultName}] ${message}`);
 			continue;
 		}
@@ -394,9 +437,14 @@ export async function applyPlan(fs: FsApi, plan: SyncPlan, opts: ApplyOptions): 
 					logger.debug(`[${vp.vaultName}] ${change.action === "create" ? "新增" : "更新"} ${change.path}`);
 				}
 			} catch (e) {
-				const message = e instanceof Error ? e.message : String(e);
-				failedFiles.push({ path: change.path, error: message });
-				logger.warn(`[${vp.vaultName}] ${change.action === "delete" ? "删除" : "写入"}失败 ${change.path}: ${message}`);
+				const info = describeError(e);
+				failedFiles.push({
+					path: change.path,
+					error: info.message,
+					...(info.code ? { code: info.code } : {}),
+					...(info.params ? { params: info.params } : {}),
+				});
+				logger.warn(`[${vp.vaultName}] ${change.action === "delete" ? "删除" : "写入"}失败 ${change.path}: ${info.message}`);
 			}
 		}
 
@@ -404,9 +452,14 @@ export async function applyPlan(fs: FsApi, plan: SyncPlan, opts: ApplyOptions): 
 		try {
 			await updateVaultState(fs, vp.vaultPath, applied, plan, complete);
 		} catch (e) {
-			const message = e instanceof Error ? e.message : String(e);
-			failedFiles.push({ path: "configsync-hub/state.json", error: `写入状态文件失败：${message}` });
-			logger.warn(`[${vp.vaultName}] 写入状态文件失败 ${message}`);
+			const info = describeError(e);
+			failedFiles.push({
+				path: "configsync-hub/state.json",
+				error: `写入状态文件失败：${info.message}`,
+				code: "err.stateWriteFailed",
+				params: { detail: info.message },
+			});
+			logger.warn(`[${vp.vaultName}] 写入状态文件失败 ${info.message}`);
 		}
 
 		if (opts.backup.enabled) {
@@ -527,12 +580,25 @@ export interface HubHealth {
 	ok: boolean;
 	level: "ok" | "warn" | "error";
 	message: string;
+	/** 可翻译消息键与参数（T14） */
+	key: string;
+	params?: Record<string, string>;
 	manifest?: HubManifest;
 }
 
 export async function checkHub(fs: FsApi, hubPath: string): Promise<HubHealth> {
-	if (!hubPath) return { ok: false, level: "error", message: "尚未设置 Hub 目录" };
-	if (!(await fs.exists(hubPath))) return { ok: false, level: "error", message: `Hub 目录不存在：${hubPath}` };
+	if (!hubPath) {
+		return { ok: false, level: "error", message: "尚未设置 Hub 目录", key: "hub.health.noHub" };
+	}
+	if (!(await fs.exists(hubPath))) {
+		return {
+			ok: false,
+			level: "error",
+			message: `Hub 目录不存在：${hubPath}`,
+			key: "hub.health.dirMissing",
+			params: { path: hubPath },
+		};
+	}
 
 	const manifest = await loadHubManifest(fs, hubPath);
 	if (!manifest) {
@@ -541,6 +607,7 @@ export async function checkHub(fs: FsApi, hubPath: string): Promise<HubHealth> {
 			ok: false,
 			level: hasConfig ? "warn" : "error",
 			message: hasConfig ? "Hub 缺少 manifest.json，请重新推送一次" : "Hub 目录为空，请从当前库初始化",
+			key: hasConfig ? "hub.health.configNoManifest" : "hub.health.emptyDir",
 		};
 	}
 
@@ -556,10 +623,19 @@ export async function checkHub(fs: FsApi, hubPath: string): Promise<HubHealth> {
 			ok: false,
 			level: "warn",
 			message: `抽查 ${sample.length} 个文件中有 ${missing} 个缺失，建议重新推送后再同步`,
+			key: "hub.health.missingFiles",
+			params: { sample: String(sample.length), missing: String(missing) },
 			manifest,
 		};
 	}
-	return { ok: true, level: "ok", message: `Hub 正常（${manifest.files.length} 个文件，版本 ${manifest.configVersion}）`, manifest };
+	return {
+		ok: true,
+		level: "ok",
+		message: `Hub 正常（${manifest.files.length} 个文件，版本 ${manifest.configVersion}）`,
+		key: "hub.health.ok",
+		params: { count: String(manifest.files.length), version: manifest.configVersion },
+		manifest,
+	};
 }
 
 /** 目标库相对 Hub 的状态（FR-204） */

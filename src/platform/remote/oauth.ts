@@ -11,6 +11,7 @@ import { createHash, randomBytes } from "crypto";
 import { shell as electronShell } from "electron";
 import { createServer } from "http";
 import { http } from "./http";
+import { csError } from "../../core/errors";
 
 export interface OAuthClient {
 	authorizeUrl: string;
@@ -89,10 +90,15 @@ async function exchangeToken(client: OAuthClient, code: string, redirectUri: str
 	if (client.basicSecret) headers["authorization"] = `Basic ${basicHeader(client.clientId, client.clientSecret)}`;
 
 	const res = await http(client.tokenUrl, { method: "POST", headers, body: body.toString(), timeoutMs: 30000 });
-	if (!res.ok) throw new Error(`换取 access token 失败（HTTP ${res.status}）: ${res.text.slice(0, 300)}`);
+	if (!res.ok) {
+		throw csError("err.oauthExchangeFailed", `换取 access token 失败（HTTP ${res.status}）: ${res.text.slice(0, 300)}`, {
+			status: res.status,
+			detail: res.text.slice(0, 300),
+		});
+	}
 	const json = res.json() as Record<string, unknown>;
 	const access = tokenField(json, "access_token");
-	if (!access) throw new Error("授权响应中没有 access_token");
+	if (!access) throw csError("err.oauthNoAccessToken", "授权响应中没有 access_token");
 	const out: TokenResult = { accessToken: access };
 	const refresh = tokenField(json, "refresh_token");
 	if (refresh) out.refreshToken = refresh;
@@ -146,7 +152,7 @@ export async function authorize(client: OAuthClient): Promise<TokenResult> {
 				res.writeHead(400, { "content-type": "text/html; charset=utf-8" });
 				res.end("<h1>授权失败</h1><p>state 校验失败，请重新授权。</p>");
 				closeServer();
-				reject(new Error("授权回调 state 校验失败，请重新授权"));
+				reject(csError("err.oauthStateMismatch", "授权回调 state 校验失败，请重新授权"));
 				return;
 			}
 			res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -156,14 +162,16 @@ export async function authorize(client: OAuthClient): Promise<TokenResult> {
 					: `<h1>授权成功</h1><p>请回到 Obsidian 继续。</p><script>window.setTimeout(()=>window.close(),1500)</script>`
 			);
 			closeServer();
-			if (err) reject(new Error(`授权被拒绝：${err}`));
+			if (err) reject(csError("err.oauthDenied", `授权被拒绝：${err}`, { error: err }));
 			else if (value) resolve(value);
-			else reject(new Error("回调中没有拿到授权码"));
+			else reject(csError("err.oauthNoCode", "回调中没有拿到授权码"));
 		});
 		server.on("error", (e: Error) =>
 			reject(
-				new Error(
-					`无法启动本地回调服务（端口 ${port} 可能已被占用；请在设置中修改「重定向端口」并同步更新 OAuth 应用里注册的回调地址）: ${e.message}`
+				csError(
+					"err.oauthListenFailed",
+					`无法启动本地回调服务（端口 ${port} 可能已被占用；请在设置中修改「重定向端口」并同步更新 OAuth 应用里注册的回调地址）: ${e.message}`,
+					{ port, msg: e.message }
 				)
 			)
 		);
@@ -176,7 +184,7 @@ export async function authorize(client: OAuthClient): Promise<TokenResult> {
 			} catch {
 				/* ignore */
 			}
-			reject(new Error("授权超时（5 分钟）"));
+			reject(csError("err.oauthTimeout", "授权超时（5 分钟）"));
 		}, 5 * 60 * 1000);
 	});
 
@@ -194,10 +202,15 @@ export async function refresh(client: OAuthClient, refreshToken: string): Promis
 	if (client.basicSecret) headers["authorization"] = `Basic ${basicHeader(client.clientId, client.clientSecret)}`;
 
 	const res = await http(client.tokenUrl, { method: "POST", headers, body: body.toString(), timeoutMs: 30000 });
-	if (!res.ok) throw new Error(`刷新 token 失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`);
+	if (!res.ok) {
+		throw csError("err.oauthRefreshFailed", `刷新 token 失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`, {
+			status: res.status,
+			detail: res.text.slice(0, 200),
+		});
+	}
 	const json = res.json() as Record<string, unknown>;
 	const access = tokenField(json, "access_token");
-	if (!access) throw new Error("刷新响应中没有 access_token");
+	if (!access) throw csError("err.oauthNoRefreshedToken", "刷新响应中没有 access_token");
 	const out: TokenResult = { accessToken: access };
 	const refresh = tokenField(json, "refresh_token");
 	if (refresh) out.refreshToken = refresh;

@@ -9,6 +9,7 @@ import { RemoteConfig, RemoteKind, RemoteSnapshotMeta } from "../../core/types";
 import { RemoteTransport } from "../../core/remote/types";
 import { SnapshotZipName, REMOTE_META_NAME } from "./consts";
 import { http, httpBuffer, requireOk } from "./http";
+import { csError } from "../../core/errors";
 
 export type GitHostKind = "github" | "gitlab" | "gitea";
 
@@ -42,8 +43,11 @@ function readCfg(kind: GitHostKind, cfg: RemoteConfig): GitCfg {
 	const repo = (o["repo"] || "").trim();
 	const token = (o["token"] || "").trim();
 	const path = (o["path"] || "configsync-hub.zip").replace(/^\/+/, "");
-	if (!owner || !repo) throw new Error("请填写仓库所有者（owner）与仓库名（repo）");
-	if (!token) throw new Error(`请填写 ${kind === "gitlab" ? "GitLab Access Token" : "Token / PAT"}`);
+	if (!owner || !repo) throw csError("err.gitRepoRequired", "请填写仓库所有者（owner）与仓库名（repo）");
+	if (!token) {
+		const label = kind === "gitlab" ? "GitLab Access Token" : "Token / PAT";
+		throw csError("err.gitTokenRequired", `请填写 ${label}`, { label });
+	}
 	return {
 		apiBase: kind === "github" ? base : kind === "gitlab" ? `${base}/api/v4` : `${base}/api/v1`,
 		owner,
@@ -86,19 +90,24 @@ function parseMeta(text: string): RemoteSnapshotMeta | null {
 	}
 }
 
-async function getFile(kind: GitHostKind, cfg: RemoteConfig, file: string): Promise<{ text: string; data: Buffer } | null> {
+async function getFile(kind: GitHostKind, cfg: RemoteConfig, file: string): Promise<{ text: string; data: Buffer; sha?: string } | null> {
 	const g = readCfg(kind, cfg);
 	const res = await http(fileUrl(kind, g, file), { headers: authHeaders(kind, g.token), timeoutMs: 30000 });
 	if (res.status === 404) return null;
 	requireOk(res, "读取远端文件");
 	const json = res.json() as Record<string, unknown>;
+	const sha = typeof json["sha"] === "string" ? json["sha"] : undefined;
 	if (typeof json["content"] === "string") {
-		return { text: Buffer.from(json["content"], "base64").toString("utf8"), data: decodeContent(json["content"]) };
+		return {
+			text: Buffer.from(json["content"], "base64").toString("utf8"),
+			data: decodeContent(json["content"]),
+			...(sha ? { sha } : {}),
+		};
 	}
 	if (typeof json["download_url"] === "string") {
 		const dl = await httpBuffer(String(json["download_url"]), { headers: authHeaders(kind, g.token), timeoutMs: 60000 });
 		if (dl.status !== 200) return null;
-		return { text: dl.buffer.toString("utf8"), data: dl.buffer };
+		return { text: dl.buffer.toString("utf8"), data: dl.buffer, ...(sha ? { sha } : {}) };
 	}
 	return null;
 }
@@ -131,14 +140,8 @@ async function putFile(kind: GitHostKind, cfg: RemoteConfig, file: string, body:
 		return;
 	}
 
-	const sha = existing
-		? await (async () => {
-				const res = await http(fileUrl(kind, g, file), { headers: authHeaders(kind, g.token), timeoutMs: 30000 });
-				if (!res.ok) return undefined;
-				const json = res.json() as Record<string, unknown>;
-				return typeof json["sha"] === "string" ? String(json["sha"]) : undefined;
-		  })()
-		: undefined;
+	// getFile 已经读到 sha，直接复用，避免再发一次 GET（T11）
+	const sha = existing?.sha;
 
 	const payload: Record<string, unknown> = {
 		message: existing ? "chore: update configsync hub snapshot" : "chore: add configsync hub snapshot",
@@ -168,7 +171,7 @@ function makeGitHost(kind: GitHostKind, remoteType: RemoteKind): RemoteTransport
 		async download(cfg: RemoteConfig): Promise<{ meta: RemoteSnapshotMeta; data: Buffer }> {
 			const metaRes = await self.readMeta(cfg);
 			const got = await getFile(kind, cfg, mainFileName(cfg));
-			if (!got) throw new Error("远端没有找到快照文件");
+			if (!got) throw csError("err.remoteNoSnapshot", "远端没有找到快照文件");
 			const meta = metaRes ?? parseMeta(got.text);
 			return { meta: meta ?? fallbackMeta(got.data.length), data: got.data };
 		},
@@ -183,7 +186,11 @@ function makeGitHost(kind: GitHostKind, remoteType: RemoteKind): RemoteTransport
 					? `${g.apiBase}/projects/${encodeURIComponent(`${g.owner}/${g.repo}`)}`
 					: `${g.apiBase}/repos/${encodeURIComponent(g.owner)}/${encodeURIComponent(g.repo)}`;
 			const res = await http(url, { headers: authHeaders(kind, g.token), timeoutMs: 20000 });
-			if (!res.ok) throw new Error(`无法访问仓库（HTTP ${res.status}）：请检查 owner/repo 与 token 权限`);
+			if (!res.ok) {
+				throw csError("err.gitRepoUnreachable", `无法访问仓库（HTTP ${res.status}）：请检查 owner/repo 与 token 权限`, {
+					status: res.status,
+				});
+			}
 		},
 	};
 	return self;

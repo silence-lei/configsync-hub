@@ -118,7 +118,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			)
 			.addButton((b) =>
 				b.setButtonText(t("common.browse")).onClick(async () => {
-					const picked = await pickDirectory(this.app);
+					const picked = await pickDirectory(this.app, t("picker.hubDir"));
 					if (picked) {
 						s.hubPath = picked;
 						await this.plugin.saveSettings();
@@ -191,7 +191,8 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 		}
 		const health = await checkHub(this.plugin.platform.fs, s.hubPath);
 		const box = el.createDiv({ cls: `configsync-hub-health-box is-${health.level}` });
-		box.createDiv({ text: `${t("hub.health")}：${health.message}` });
+		const healthText = health.key ? t(health.key, health.params) : health.message;
+		box.createDiv({ text: `${t("hub.health")}：${healthText}` });
 		if (health.manifest) {
 			const m = health.manifest;
 			const info = box.createDiv({ cls: "configsync-hub-muted" });
@@ -231,7 +232,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			)
 			.addButton((b) =>
 				b.setButtonText(t("common.browse")).onClick(async () => {
-					const picked = await pickDirectory(this.app);
+					const picked = await pickDirectory(this.app, t("picker.targetDir"));
 					if (!picked) return;
 					await this.plugin.addTarget(picked);
 					this.update();
@@ -580,6 +581,27 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 		for (const cfg of s.remotes) {
 			await this.renderRemoteRow(listEl, cfg);
 		}
+
+		new Setting(body)
+			.setName(t("cloud.clearCredentials"))
+			.setDesc(t("cloud.clearCredentialsDesc"))
+			.addButton((b) =>
+				b
+					.setButtonText(t("cloud.clearCredentials"))
+					.setDestructive()
+					.onClick(() => {
+						new ConfirmModal(this.app, {
+							title: t("cloud.clearCredentials"),
+							message: t("cloud.clearCredentialsConfirm"),
+							confirmText: t("common.confirm"),
+							cancelText: t("common.cancel"),
+							danger: true,
+							onConfirm: async () => {
+								await this.plugin.clearAllRemoteCredentials();
+							},
+						}).open();
+					})
+			);
 	}
 
 	private async renderRemoteRow(parent: HTMLElement, cfg: RemoteConfig): Promise<void> {
@@ -631,6 +653,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 				if (idx >= 0) s.remotes[idx] = remote;
 				else s.remotes.push(remote);
 				await this.plugin.saveSettings();
+				this.plugin.invalidateRemoteState(remote.id);
 				new Notice(t("notice.remoteSaved", { name: remote.name }));
 				this.update();
 			},

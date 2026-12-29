@@ -45,11 +45,16 @@ export class ConfirmModal extends Modal {
 }
 
 export class PreviewModal extends Modal {
+	private confirmed = false;
+	private settled = false;
+
 	constructor(
 		app: App,
 		private readonly t: Translate,
 		private readonly plan: SyncPlan,
-		private readonly onConfirm: () => void | Promise<void>
+		private readonly onConfirm: () => void | Promise<void>,
+		/** 取消 / 直接关闭时回调，供调用方 resolve 掉等待中的 Promise（T13） */
+		private readonly onCancel?: () => void
 	) {
 		super(app);
 	}
@@ -70,6 +75,7 @@ export class PreviewModal extends Modal {
 
 		if (total.create + total.update + total.delete === 0) {
 			contentEl.createEl("p", { text: t("modal.preview.nothing") });
+			new Setting(contentEl).addButton((b) => b.setButtonText(t("common.close")).setCta().onClick(() => this.close()));
 			return;
 		}
 
@@ -98,6 +104,8 @@ export class PreviewModal extends Modal {
 					.setButtonText(t("common.confirm"))
 					.setCta()
 					.onClick(async () => {
+						this.confirmed = true;
+						this.settled = true;
 						this.close();
 						await this.onConfirm();
 					})
@@ -107,6 +115,10 @@ export class PreviewModal extends Modal {
 
 	onClose(): void {
 		this.contentEl.empty();
+		if (!this.settled) {
+			this.settled = true;
+			if (!this.confirmed) this.onCancel?.();
+		}
 	}
 }
 
@@ -119,6 +131,10 @@ export class ResultModal extends Modal {
 		const t = this.t;
 		const { contentEl, titleEl } = this;
 		const r = this.report;
+		const describe = (message: string, code?: string, params?: Record<string, string>): string => {
+			if (code) return t(code, params);
+			return message.startsWith("err.") ? t(message) : message;
+		};
 		titleEl.setText(t("modal.result.title"));
 		contentEl.createEl("p", {
 			text: t("modal.result.summary", { version: r.configVersion, ms: r.durationMs }),
@@ -134,11 +150,13 @@ export class ResultModal extends Modal {
 			body.createDiv({
 				text: `+${res.summary.create} ~${res.summary.update} -${res.summary.delete} =${res.summary.skip}`,
 			});
-			if (res.error) body.createDiv({ text: res.error, cls: "configsync-hub-error" });
+			if (res.error) {
+				body.createDiv({ text: describe(res.error, res.errorCode, res.errorParams), cls: "configsync-hub-error" });
+			}
 			if (res.failedFiles?.length) {
 				const failEl = body.createDiv({ cls: "configsync-hub-error" });
 				for (const f of res.failedFiles) {
-					failEl.createDiv({ text: `✗ ${f.path}：${f.error}` });
+					failEl.createDiv({ text: `✗ ${f.path}：${describe(f.error, f.code, f.params)}` });
 				}
 			}
 			if (res.backupPath) body.createDiv({ text: res.backupPath, cls: "configsync-hub-muted" });
