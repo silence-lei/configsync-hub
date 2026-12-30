@@ -64,6 +64,30 @@ export class PreviewModal extends Modal {
 		const { contentEl, titleEl } = this;
 		titleEl.setText(t("modal.preview.title"));
 
+		// 插件版本差异警告（T25）
+		const diffs = this.plan.plans.flatMap((vp) =>
+			(vp.pluginDiffs ?? []).map((diff) => ({
+				...diff,
+				vaultName: vp.vaultName,
+				skipped: vp.skippedPlugins?.includes(diff.pluginId) ?? false,
+			}))
+		);
+		if (diffs.length) {
+			const warnEl = contentEl.createDiv({ cls: "configsync-hub-warning" });
+			warnEl.createDiv({ text: t("preview.pluginVersionsTitle") });
+			for (const diff of diffs) {
+				const key = diff.direction === "downgrade" ? "preview.pluginDowngrade" : "preview.pluginUpgrade";
+				let line = t(key, {
+					vault: diff.vaultName,
+					plugin: diff.pluginId,
+					hub: diff.hubVersion,
+					local: diff.localVersion,
+				});
+				if (diff.skipped) line += ` (${t("preview.pluginSkipped")})`;
+				warnEl.createDiv({ text: line });
+			}
+		}
+
 		const total = this.plan.plans.reduce(
 			(acc, p) => ({
 				create: acc.create + p.summary.create,

@@ -8,13 +8,14 @@ import * as path from "path";
 import { FsApi, readJson, writeJson } from "./fs";
 import { sha256 } from "./hash";
 import { hubBackupDir, hubConfigDir, OBSIDIAN_DIR, relToAbs, SELF_DIR_LIST, vaultConfigDir, vaultStatePath } from "./paths";
-import { createManifest, loadHubManifest, manifestToMap, saveHubManifest } from "./manifest";
+import { createManifest, loadHubManifest, manifestPluginVersions, manifestToMap, saveHubManifest } from "./manifest";
 import { LocalFileInfo, PlannedFile, PlanSummary, planVault, VaultPlan } from "./planner";
 import { createVaultBackup, pruneBackups } from "./backup";
 import { Logger, NullLogger } from "./logger";
-import { BackupPolicy, FileEntry, FileFingerprint, HubManifest, VaultSyncState, VaultTarget } from "./types";
-import { normalizeRel, RuleSet } from "./rules";
+import { BackupPolicy, ConfigSyncSettings, FileEntry, FileFingerprint, HubManifest, VaultSyncState, VaultTarget } from "./types";
+import { buildRuleSet, normalizeRel, pluginIdOf, RuleSet } from "./rules";
 import { ConfigSyncError, csError } from "./errors";
+import { diffPluginVersions, PluginVersionDiff } from "./pluginVersions";
 
 /* ------------------------------ 扫描 ------------------------------ */
 
@@ -260,18 +261,39 @@ export interface SyncPlan {
 	manifest: HubManifest;
 }
 
-export async function planSync(
-	fs: FsApi,
-	opts: { hubPath: string; targets: VaultTarget[]; rules: RuleSet; prune: boolean },
-	logger: Logger = new NullLogger()
-): Promise<SyncPlan> {
+export interface PlanSyncOptions {
+	hubPath: string;
+	targets: VaultTarget[];
+	/** 全局规则；未传 settings 时所有目标库都用它 */
+	rules: RuleSet;
+	prune: boolean;
+	/** 传入设置后按 target.overrides 生成按库规则，并做插件版本比对（T20/T25） */
+	settings?: ConfigSyncSettings;
+}
+
+/** 读取目标库已安装插件的版本（plugins/<id>/manifest.json 的 version 字段） */
+async function readTargetPluginVersions(fs: FsApi, configDir: string, ids: string[]): Promise<Record<string, string>> {
+	const out: Record<string, string> = {};
+	for (const id of ids) {
+		try {
+			const p = relToAbs(configDir, `plugins/${id}/manifest.json`);
+			if (!(await fs.exists(p))) continue;
+			const json = JSON.parse((await fs.readFile(p)).toString("utf8")) as { version?: unknown };
+			if (typeof json.version === "string" && json.version) out[id] = json.version;
+		} catch {
+			/* 单个插件 manifest 读失败不影响计划 */
+		}
+	}
+	return out;
+}
+
+export async function planSync(fs: FsApi, opts: PlanSyncOptions, logger: Logger = new NullLogger()): Promise<SyncPlan> {
 	const manifest = await loadHubManifest(fs, opts.hubPath);
 	if (!manifest) throw csError("err.manifestInvalid", "Hub 中没有有效的 manifest.json，请先初始化 Hub");
 
-	const hubFiles = new Map<string, FileEntry>();
-	for (const f of manifest.files) {
-		if (opts.rules.isSynced(f.path)) hubFiles.set(f.path, f);
-	}
+	const allHubFiles = new Map<string, FileEntry>();
+	for (const f of manifest.files) allHubFiles.set(f.path, f);
+	const hubPluginVersions = manifestPluginVersions(manifest);
 
 	const plans: VaultPlan[] = [];
 	for (const target of opts.targets) {
@@ -287,14 +309,43 @@ export async function planSync(
 			});
 			continue;
 		}
+		// T20：按目标库 overrides 生成该库自己的规则
+		const targetRules = opts.settings ? buildRuleSet(opts.settings, target.overrides) : opts.rules;
 		const state = (await readJson<VaultSyncState>(fs, vaultStatePath(target.path))) ?? { fileFingerprints: {} };
-		const localMap = new Map<string, LocalFileInfo>();
-		const scan = await scanConfigDir(fs, configDir, opts.rules, state.fileFingerprints, logger);
-		for (const [rel, i] of scan.info) localMap.set(rel, i);
+		const scan = await scanConfigDir(fs, configDir, targetRules, state.fileFingerprints, logger);
+		let localMap: Map<string, LocalFileInfo> = new Map(scan.info);
+		let targetHubFiles = new Map<string, FileEntry>();
+		for (const [rel, entry] of allHubFiles) {
+			if (targetRules.isSynced(rel)) targetHubFiles.set(rel, entry);
+		}
 
-		plans.push(planVault(target.path, target.name, hubFiles, localMap, { prune: opts.prune }));
+		// T25：比较插件版本，目标库版本更高时警告，必要时跳过该插件
+		const relevantHubVersions: Record<string, string> = {};
+		for (const id of Object.keys(hubPluginVersions)) {
+			if (targetRules.isSynced(`plugins/${id}/manifest.json`)) relevantHubVersions[id] = hubPluginVersions[id];
+		}
+		let pluginDiffs: PluginVersionDiff[] = [];
+		if (Object.keys(relevantHubVersions).length) {
+			const localVersions = await readTargetPluginVersions(fs, configDir, Object.keys(relevantHubVersions));
+			pluginDiffs = diffPluginVersions(relevantHubVersions, localVersions);
+		}
+		const downgradeIds = new Set(pluginDiffs.filter((d) => d.direction === "downgrade").map((d) => d.pluginId));
+		const skipIds = opts.settings?.skipPluginDowngrade ? downgradeIds : new Set<string>();
+		if (skipIds.size) {
+			const keepPath = (rel: string): boolean => {
+				const id = pluginIdOf(rel);
+				return !id || !skipIds.has(id);
+			};
+			targetHubFiles = new Map([...targetHubFiles].filter(([rel]) => keepPath(rel)));
+			localMap = new Map([...localMap].filter(([rel]) => keepPath(rel)));
+		}
+
+		const vp = planVault(target.path, target.name, targetHubFiles, localMap, { prune: opts.prune });
+		if (pluginDiffs.length) vp.pluginDiffs = pluginDiffs;
+		if (skipIds.size) vp.skippedPlugins = [...skipIds].sort();
+		plans.push(vp);
 	}
-	return { configVersion: manifest.configVersion, hubFiles, plans, manifest };
+	return { configVersion: manifest.configVersion, hubFiles: allHubFiles, plans, manifest };
 }
 
 /* ---------------------------- 执行计划 ---------------------------- */

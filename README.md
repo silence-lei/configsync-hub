@@ -79,6 +79,8 @@ Exclusion rules (Content tab):
 - **Excluded plugins**: plugin ids such as `dataview`; equivalent to switching the plugin off in the list.
 - **Excluded paths**: glob patterns with `*` / `**`, for example `plugins/*/data.json` or `themes/**/*.css`.
 - **Delete target files missing from the Hub**: off by default, so the plugin only adds and overwrites.
+- **Per-vault rules** (Targets tab → Rules): override category toggles and add extra excluded plugins/paths for a single vault; the Content tab also offers one-click presets (exclude all data.json / plugins + themes / appearance + snippets).
+- **Plugin version checks**: when a target vault has a newer plugin version than the Hub, the sync preview warns about the downgrade; enable "Skip plugins that would be downgraded" in Advanced to leave such plugins untouched.
 
 ---
 
@@ -258,7 +260,8 @@ Every platform-specific or internal API (`FileSystemAdapter.getBasePath()`, the 
 - **FR-301~303/308** Full and single-vault sync, incremental updates, failure isolation and summary report.
 - **FR-307** Dry-run preview before syncing.
 - **FR-501~505** Automatic backups, retention, one-click restore, export/import zip.
-- **FR-601~603** Category toggles, whole-plugin exclusion, glob path exclusion.
+- **FR-601~603** Category toggles, whole-plugin exclusion, glob path exclusion, quick presets.
+- **FR-604** Per-vault override rules (categories, excluded plugins and paths), plugin version diff warnings and optional skip on downgrade.
 - **FR-701~704** Six-tab settings UI, nine commands, result notices with details, sync log.
 - **Cloud sync** Hub snapshot packing/unpacking, GitHub/GitLab/Gitea/Google Drive/OneDrive/WebDAV/local folder, OAuth PKCE, startup check.
 - **FR-304/305/306** Startup check, automatic push (polling plus debounce), scheduled sync.
@@ -268,7 +271,6 @@ Every platform-specific or internal API (`FileSystemAdapter.getBasePath()`, the 
 
 - **FR-203** Target vault groups (P1).
 - **FR-401~403** Two-way sync and conflict resolution (v1.x).
-- **FR-604** Per-vault override rules (P2).
 - Full mobile support (v2.0): the mobile sandbox cannot read or write other vaults, so only export/import zip or a Hub inside a synced folder works.
 - Hub version tree and arbitrary version rollback (open question 3).
 

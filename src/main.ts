@@ -116,6 +116,17 @@ export default class ConfigSyncPlugin extends Plugin {
 		return buildRuleSet(this.settings);
 	}
 
+	/** 当前库作为目标库时，沿用它在设置里的按库规则覆盖（T20） */
+	private targetForVault(vaultPath: string): VaultTarget {
+		const existing = this.settings.targets.find((t) => t.path === vaultPath);
+		if (existing) return { ...existing, enabled: true };
+		return {
+			path: vaultPath,
+			name: this.platform?.getCurrentVaultName() || path.basename(vaultPath),
+			enabled: true,
+		};
+	}
+
 	/* ------------------------------ 设置 ------------------------------ */
 
 	async loadSettings(): Promise<void> {
@@ -424,12 +435,7 @@ export default class ConfigSyncPlugin extends Plugin {
 			new Notice(this.t("notice.noVaultPath"));
 			return;
 		}
-		const target: VaultTarget = {
-			path: vaultPath,
-			name: this.platform.getCurrentVaultName() || path.basename(vaultPath),
-			enabled: true,
-		};
-		await this.runSync([target], false);
+		await this.runSync([this.targetForVault(vaultPath)], false);
 	}
 
 	/* ---------------------------- 同步流程 ---------------------------- */
@@ -449,7 +455,7 @@ export default class ConfigSyncPlugin extends Plugin {
 
 	async previewSync(): Promise<void> {
 		const targets = this.settings.targets.filter((t) => t.enabled);
-		const list = targets.length ? targets : this.currentVaultPath ? [{ path: this.currentVaultPath, name: "current", enabled: true }] : [];
+		const list = targets.length ? targets : this.currentVaultPath ? [this.targetForVault(this.currentVaultPath)] : [];
 		if (!list.length) {
 			new Notice(this.t("notice.noTargets"));
 			return;
@@ -498,7 +504,13 @@ export default class ConfigSyncPlugin extends Plugin {
 		try {
 			plan = await planSync(
 				this.fs,
-				{ hubPath: this.hubPath, targets, rules: this.rules(), prune: this.settings.pruneExtraneous },
+				{
+					hubPath: this.hubPath,
+					targets,
+					rules: this.rules(),
+					prune: this.settings.pruneExtraneous,
+					settings: this.settings,
+				},
 				this.logger
 			);
 		} catch (e) {
@@ -510,8 +522,22 @@ export default class ConfigSyncPlugin extends Plugin {
 			(acc, p) => acc + p.summary.create + p.summary.update + p.summary.delete,
 			0
 		);
+		const willShowPreview = dryRun || (this.settings.confirmBeforeSync && total > 0);
 
-		if (dryRun || (this.settings.confirmBeforeSync && total > 0)) {
+		// T25：目标库插件版本更高时警告；没有预览弹窗时用 Notice 明确提示
+		const downgradeIds = new Set<string>();
+		for (const vp of plan.plans) {
+			for (const diff of vp.pluginDiffs ?? []) {
+				if (diff.direction === "downgrade") downgradeIds.add(diff.pluginId);
+			}
+		}
+		if (downgradeIds.size && !willShowPreview) {
+			const plugins = [...downgradeIds].sort().join(", ");
+			const key = this.settings.skipPluginDowngrade ? "notice.pluginDowngradeSkipped" : "notice.pluginDowngradeWarning";
+			new Notice(this.t(key, { count: downgradeIds.size, plugins }), 8000);
+		}
+
+		if (willShowPreview) {
 			return new Promise<SyncReport | null>((resolve) => {
 				new PreviewModal(
 					this.app,
@@ -621,6 +647,7 @@ export default class ConfigSyncPlugin extends Plugin {
 					targets: this.settings.targets,
 					rules: this.rules(),
 					prune: this.settings.pruneExtraneous,
+					settings: this.settings,
 				},
 				new NullLogger()
 			);
@@ -981,9 +1008,10 @@ export default class ConfigSyncPlugin extends Plugin {
 				this.fs,
 				{
 					hubPath: this.hubPath,
-					targets: [{ path: vaultPath, name: path.basename(vaultPath), enabled: true }],
+					targets: [this.targetForVault(vaultPath)],
 					rules: this.rules(),
 					prune: this.settings.pruneExtraneous,
+					settings: this.settings,
 				},
 				new NullLogger()
 			);

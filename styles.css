@@ -55,6 +55,12 @@
 	word-break: break-all;
 }
 
+.configsync-hub-warning {
+	color: var(--text-warning);
+	word-break: break-word;
+	margin: 6px 0;
+}
+
 .configsync-hub-dim {
 	opacity: 0.55;
 }

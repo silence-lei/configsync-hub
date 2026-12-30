@@ -6,6 +6,7 @@
 
 import { FileEntry } from "./types";
 import { pluginIdOf } from "./rules";
+import type { PluginVersionDiff } from "./pluginVersions";
 
 export type FileAction = "create" | "update" | "delete" | "skip";
 
@@ -43,6 +44,10 @@ export interface VaultPlan {
 	summary: PlanSummary;
 	/** 计划阶段就失败（如目标库不存在） */
 	error?: string;
+	/** 插件版本差异（T25）：用于预览警告 */
+	pluginDiffs?: PluginVersionDiff[];
+	/** 因目标库版本更高而被跳过的插件 id（开启 skipPluginDowngrade 时） */
+	skippedPlugins?: string[];
 }
 
 export interface PlanOptions {

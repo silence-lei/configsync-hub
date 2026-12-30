@@ -121,6 +121,16 @@ export interface RemoteSnapshotMeta {
 	sourceVault?: string;
 }
 
+/** 单个目标库的规则覆盖（T20）：未指定的项沿用全局设置 */
+export interface TargetRuleOverrides {
+	/** 覆盖全局分类开关：键存在则以该库为准（true 强制同步 / false 此库跳过） */
+	categories?: Partial<Record<SyncCategoryId, boolean>>;
+	/** 在该库上追加排除的插件 id */
+	excludedPlugins?: string[];
+	/** 在该库上追加排除的路径通配 */
+	excludedPaths?: string[];
+}
+
 /** 目标库 */
 export interface VaultTarget {
 	/** 绝对路径 */
@@ -129,6 +139,8 @@ export interface VaultTarget {
 	enabled: boolean;
 	/** 手工添加的库（不在 Obsidian 注册表中） */
 	manual?: boolean;
+	/** 按库覆盖的同步规则 */
+	overrides?: TargetRuleOverrides;
 }
 
 export interface BackupPolicy {
@@ -175,6 +187,8 @@ export interface ConfigSyncSettings {
 	debugConsole: boolean;
 	/** 同步前弹出预览确认 */
 	confirmBeforeSync: boolean;
+	/** 目标库插件版本高于 Hub 时跳过该插件（否则仅警告） */
+	skipPluginDowngrade: boolean;
 	/** 远端存档点列表 */
 	remotes: RemoteConfig[];
 	remote: RemoteSettings;
@@ -213,6 +227,7 @@ export function defaultSettings(): ConfigSyncSettings {
 		enableLog: true,
 		debugConsole: false,
 		confirmBeforeSync: false,
+		skipPluginDowngrade: false,
 		remotes: [],
 		remote: { autoPullOnStartup: false, autoPushAfterHubPush: false, backupHub: true },
 		pluginSelection: {},

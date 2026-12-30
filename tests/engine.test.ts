@@ -390,3 +390,68 @@ test("T14：核心错误携带可翻译错误码", async () => {
 	const health = await checkHub(fs, "/empty-hub");
 	assert.equal(health.key, "hub.health.dirMissing");
 });
+
+test("T20：planSync 按目标库 overrides 生成该库变更", async () => {
+	const fs = new MemoryFs();
+	seedSource(fs);
+	seedTarget(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+
+	s.targets[0].overrides = {
+		categories: { snippets: false },
+		excludedPlugins: ["dataview"],
+		excludedPaths: ["themes/**"],
+	};
+	const plan = await planSync(
+		fs,
+		{ hubPath: HUB, targets: s.targets, rules, prune: false, settings: s },
+		new NullLogger()
+	);
+	const vp = plan.plans[0];
+	const paths = vp.changes.filter((c) => c.action !== "skip").map((c) => c.path);
+	assert.ok(!paths.some((p) => p.startsWith("plugins/dataview/")), "按库排除的插件不应进入该库计划");
+	assert.ok(!paths.some((p) => p.startsWith("snippets/")), "按库关闭的类别不应进入该库计划");
+	assert.ok(!paths.some((p) => p.startsWith("themes/")), "按库排除的路径不应进入该库计划");
+	assert.ok(paths.includes("plugins/templater/main.js"));
+	assert.ok(paths.includes("hotkeys.json"));
+});
+
+test("T25：目标库插件版本更高时标记降级，开启跳过后不动该插件", async () => {
+	const fs = new MemoryFs();
+	seedSource(fs);
+	seedTarget(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	// 目标库已安装比 Hub 更新的 dataview
+	fs.seed(
+		path.join(TARGET, ".obsidian/plugins/dataview/manifest.json"),
+		JSON.stringify({ id: "dataview", version: "9.9.9" })
+	);
+
+	const plan = await planSync(
+		fs,
+		{ hubPath: HUB, targets: s.targets, rules, prune: true, settings: s },
+		new NullLogger()
+	);
+	const vp = plan.plans[0];
+	const diff = vp.pluginDiffs?.find((d) => d.pluginId === "dataview");
+	assert.equal(diff?.direction, "downgrade");
+	assert.equal(diff?.hubVersion, "1.2.3");
+	assert.equal(diff?.localVersion, "9.9.9");
+	assert.equal(vp.skippedPlugins, undefined);
+	assert.ok(vp.changes.some((c) => c.path === "plugins/dataview/main.js" && c.action !== "skip"));
+
+	s.skipPluginDowngrade = true;
+	const plan2 = await planSync(
+		fs,
+		{ hubPath: HUB, targets: s.targets, rules, prune: true, settings: s },
+		new NullLogger()
+	);
+	const vp2 = plan2.plans[0];
+	assert.deepEqual(vp2.skippedPlugins, ["dataview"]);
+	assert.ok(!vp2.changes.some((c) => c.path.startsWith("plugins/dataview/")), "跳过的插件绝不能产生创建/更新/删除");
+	assert.ok(vp2.changes.some((c) => c.path === "plugins/templater/main.js"));
+});
