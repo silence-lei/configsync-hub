@@ -14,4 +14,9 @@ declare module "electron" {
 	export const webUtils: {
 		getPathForFile?: (file: File) => string;
 	};
+	export const safeStorage: {
+		isEncryptionAvailable?: () => boolean;
+		encryptString?: (plainText: string) => Buffer;
+		decryptString?: (encrypted: Buffer) => string;
+	};
 }

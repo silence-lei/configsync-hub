@@ -9,10 +9,13 @@ import * as path from "path";
 import { existsSync, readdirSync, statSync } from "fs";
 import { moment, Notice, Platform, Plugin } from "obsidian";
 
-import { ConfigSyncSettings, defaultSettings, PluginInventoryItem, RemoteConfig, SETTINGS_SCHEMA_VERSION, VaultTarget } from "./core/types";
+import { ConfigSyncSettings, defaultSettings, PluginInventoryItem, RemoteConfig, VaultTarget } from "./core/types";
+import { migrateSettings } from "./core/settings";
+import { ConfigSyncError } from "./core/errors";
+import { assertRemoteOptions, SECRET_REMOTE_OPTION_KEYS } from "./core/remote/options";
 import { FsApi } from "./core/fs";
 import { RuleSet, buildRuleSet } from "./core/rules";
-import { SyncPlan, applyPlan, checkHub, markVaultSynced, planSync, pruneHubManifestBackups, pushToHub, readVaultState, SyncReport, VaultSyncStatus } from "./core/engine";
+import { countHubManifestBackups, SyncPlan, applyPlan, checkHub, markVaultSynced, planSync, pruneHubManifestBackups, pushToHub, readVaultState, SyncReport, VaultSyncStatus } from "./core/engine";
 import {
 	BackupInfo,
 	createVaultBackup,
@@ -28,6 +31,8 @@ import { createNodeAdapter, PlatformAdapter } from "./platform/adapter";
 import { FileLogger } from "./platform/fileLogger";
 import { clearTimer, setRepeating, setTimer } from "./platform/timers";
 import { debugLog, setDebugEnabled } from "./platform/debug";
+import { decryptSecret, encryptSecret } from "./platform/secrets";
+import { cleanupStaleTempFiles } from "./platform/nodeFs";
 import { ConfigSyncSettingTab } from "./ui/settings";
 import { ConfirmModal, PreviewModal, ResultModal } from "./ui/modals";
 import { pickFile, revealPath } from "./ui/folderPicker";
@@ -35,10 +40,14 @@ import { getTransport, authorizeRemote } from "./platform/remote";
 import { openExternal as openExternalLink } from "./platform/remote/oauth";
 import { PLUGIN_ID } from "./core/rules";
 import { scanPluginInventory } from "./core/inventory";
+import type { InventoryScanDir } from "./core/inventory";
+import { loadHubManifest, manifestPluginIds } from "./core/manifest";
 import { planRemote, pullFromRemote, pushToRemote } from "./core/remote/sync";
 
 const AUTO_PUSH_POLL_MS = 5000;
 const STATUS_CACHE_MS = 20000;
+const REMOTE_STATE_CACHE_MS = 60000;
+const SETTINGS_REFRESH_DEBOUNCE_MS = 250;
 
 export default class ConfigSyncPlugin extends Plugin {
 	settings!: ConfigSyncSettings;
@@ -51,6 +60,15 @@ export default class ConfigSyncPlugin extends Plugin {
 	private statusCache: { at: number; map: Map<string, VaultSyncStatus> } | null = null;
 	private autoPushTimer: number | null = null;
 	private lastConfigSignature = "";
+	/** 设置页防抖刷新定时器（T09） */
+	private settingsRefreshTimer: number | null = null;
+	/** 同步 / 推送互斥锁（T10） */
+	private operationBusy = false;
+	/** 远端状态缓存：id -> { at, value }（T09） */
+	private remoteStateCache = new Map<string, { at: number; value: string }>();
+	/** 结构化的日志上下文（T16） */
+	private logSession = "";
+	private logVault = "";
 	/** 设置页实例引用，用于操作完成后即时刷新界面 */
 	settingsTab: ConfigSyncSettingTab | null = null;
 
@@ -83,6 +101,7 @@ export default class ConfigSyncPlugin extends Plugin {
 	onunload(): void {
 		this.fileLogger?.flush();
 		clearTimer(this.autoPushTimer);
+		if (this.settingsRefreshTimer !== null) clearTimer(this.settingsRefreshTimer);
 	}
 
 	get currentVaultPath(): string {
@@ -97,10 +116,21 @@ export default class ConfigSyncPlugin extends Plugin {
 		return buildRuleSet(this.settings);
 	}
 
+	/** 当前库作为目标库时，沿用它在设置里的按库规则覆盖（T20） */
+	private targetForVault(vaultPath: string): VaultTarget {
+		const existing = this.settings.targets.find((t) => t.path === vaultPath);
+		if (existing) return { ...existing, enabled: true };
+		return {
+			path: vaultPath,
+			name: this.platform?.getCurrentVaultName() || path.basename(vaultPath),
+			enabled: true,
+		};
+	}
+
 	/* ------------------------------ 设置 ------------------------------ */
 
 	async loadSettings(): Promise<void> {
-		const data = ((await this.loadData()) as Partial<ConfigSyncSettings> | null) ?? {};
+		const data = migrateSettings(await this.loadData());
 		const base = defaultSettings();
 		this.settings = {
 			...base,
@@ -108,20 +138,42 @@ export default class ConfigSyncPlugin extends Plugin {
 			categories: { ...base.categories, ...(data.categories ?? {}) },
 			backup: { ...base.backup, ...(data.backup ?? {}) },
 			remote: { ...base.remote, ...(data.remote ?? {}) },
-			targets: Array.isArray(data.targets) ? data.targets : [],
-			excludedPlugins: Array.isArray(data.excludedPlugins) ? data.excludedPlugins : [],
-			excludedPaths: Array.isArray(data.excludedPaths) ? data.excludedPaths : [],
-			remotes: Array.isArray(data.remotes) ? data.remotes : [],
+			targets: data.targets ?? [],
+			excludedPlugins: data.excludedPlugins ?? [],
+			excludedPaths: data.excludedPaths ?? [],
+			remotes: data.remotes ?? [],
 			pluginSelection: { ...(data.pluginSelection ?? {}) },
-			pluginInventory: Array.isArray(data.pluginInventory) ? data.pluginInventory : [],
+			pluginInventory: data.pluginInventory ?? [],
 		};
-		this.settings.schemaVersion = SETTINGS_SCHEMA_VERSION;
+		this.decryptRemoteSecrets();
 		setDebugEnabled(this.settings.debugConsole === true);
+	}
+
+	/** 内存里保持明文便于请求使用；写盘前把敏感字段用 safeStorage 加密（T17） */
+	private decryptRemoteSecrets(): void {
+		for (const remote of this.settings.remotes) {
+			if (!remote.options) remote.options = {};
+			for (const key of SECRET_REMOTE_OPTION_KEYS) {
+				const value = remote.options[key];
+				if (value) remote.options[key] = decryptSecret(value);
+			}
+		}
+	}
+
+	private prepareSettingsForDisk(): ConfigSyncSettings {
+		const remotes = this.settings.remotes.map((remote) => {
+			const options: Record<string, string> = { ...(remote.options ?? {}) };
+			for (const key of SECRET_REMOTE_OPTION_KEYS) {
+				if (options[key]) options[key] = encryptSecret(options[key]);
+			}
+			return { ...remote, options };
+		});
+		return { ...this.settings, remotes };
 	}
 
 	async saveSettings(): Promise<void> {
 		this.invalidateStatus();
-		await this.saveData(this.settings);
+		await this.saveData(this.prepareSettingsForDisk());
 	}
 
 	async refreshTranslator(): Promise<void> {
@@ -147,6 +199,7 @@ export default class ConfigSyncPlugin extends Plugin {
 				return vp ? path.join(vaultConfigDir(vp), "configsync-hub", "configsync-hub.log") : null;
 			},
 			isEnabled: () => this.settings.enableLog,
+			getContext: () => ({ session: this.logSession, vault: this.logVault }),
 		});
 		this.logger = this.fileLogger;
 	}
@@ -271,6 +324,17 @@ export default class ConfigSyncPlugin extends Plugin {
 	}
 
 	async initHubFromCurrent(): Promise<void> {
+		if (!this.beginOperation(false)) return;
+		this.logSession = this.newLogSession();
+		this.logVault = this.platform.getCurrentVaultName() || path.basename(this.currentVaultPath);
+		try {
+			await this.initHubFromCurrentInner();
+		} finally {
+			this.endOperation();
+		}
+	}
+
+	private async initHubFromCurrentInner(): Promise<void> {
 		if (!(await this.ensureHub(true))) return;
 		const vaultPath = this.currentVaultPath;
 		if (!vaultPath) {
@@ -290,9 +354,7 @@ export default class ConfigSyncPlugin extends Plugin {
 			await markVaultSynced(this.fs, { vaultPath, configVersion: res.configVersion }, this.logger);
 			this.settings.updateNotifiedVersion = res.configVersion;
 			await this.saveSettings();
-			if (this.settings.hubManifestAutoPrune) {
-				await pruneHubManifestBackups(this.fs, this.hubPath, this.settings.hubManifestKeep, this.logger);
-			}
+			await this.autoPruneHubHistory();
 			this.invalidateStatus();
 			this.refreshSettingsView();
 		} catch (e) {
@@ -300,7 +362,18 @@ export default class ConfigSyncPlugin extends Plugin {
 		}
 	}
 
-	async pushCurrentToHub(): Promise<void> {
+	async pushCurrentToHub(quiet = false): Promise<void> {
+		if (!this.beginOperation(quiet)) return;
+		this.logSession = this.newLogSession();
+		this.logVault = this.platform.getCurrentVaultName() || path.basename(this.currentVaultPath);
+		try {
+			await this.pushCurrentToHubInner();
+		} finally {
+			this.endOperation();
+		}
+	}
+
+	private async pushCurrentToHubInner(): Promise<void> {
 		if (!(await this.ensureHub(true))) return;
 		const vaultPath = this.currentVaultPath;
 		if (!vaultPath) {
@@ -317,15 +390,30 @@ export default class ConfigSyncPlugin extends Plugin {
 			await markVaultSynced(this.fs, { vaultPath, configVersion: res.configVersion }, this.logger);
 			this.settings.updateNotifiedVersion = res.configVersion;
 			await this.saveSettings();
-			if (this.settings.hubManifestAutoPrune) {
-				await pruneHubManifestBackups(this.fs, this.hubPath, this.settings.hubManifestKeep, this.logger);
-			}
+			await this.autoPruneHubHistory();
 			this.lastConfigSignature = this.configSignature(vaultPath);
 			this.invalidateStatus();
 			this.refreshSettingsView();
 			if (this.settings.remote.autoPushAfterHubPush) await this.pushAllRemotes();
 		} catch (e) {
 			new Notice(this.errMsg(e));
+		}
+	}
+
+	/**
+	 * 推送后的 Hub 历史清理（T07）：
+	 * - 开启 autoPrune：按保留份数清理；
+	 * - 关闭 autoPrune：仍设硬上限 2×保留份数，超过时兜底清理，避免 backups 无界增长。
+	 */
+	private async autoPruneHubHistory(): Promise<void> {
+		const keep = this.settings.hubManifestKeep > 0 ? this.settings.hubManifestKeep : 10;
+		if (this.settings.hubManifestAutoPrune) {
+			await pruneHubManifestBackups(this.fs, this.hubPath, keep, this.logger);
+			return;
+		}
+		const count = await countHubManifestBackups(this.fs, this.hubPath);
+		if (count > keep * 2) {
+			await pruneHubManifestBackups(this.fs, this.hubPath, keep, this.logger);
 		}
 	}
 
@@ -347,23 +435,18 @@ export default class ConfigSyncPlugin extends Plugin {
 			new Notice(this.t("notice.noVaultPath"));
 			return;
 		}
-		const target: VaultTarget = {
-			path: vaultPath,
-			name: this.platform.getCurrentVaultName() || path.basename(vaultPath),
-			enabled: true,
-		};
-		await this.runSync([target], false);
+		await this.runSync([this.targetForVault(vaultPath)], false);
 	}
 
 	/* ---------------------------- 同步流程 ---------------------------- */
 
-	async syncAll(): Promise<void> {
+	async syncAll(quiet = false): Promise<void> {
 		const targets = this.settings.targets.filter((t) => t.enabled);
 		if (!targets.length) {
 			new Notice(this.t("notice.noTargets"));
 			return;
 		}
-		await this.runSync(targets, false);
+		await this.runSync(targets, false, quiet);
 	}
 
 	async syncVault(target: VaultTarget): Promise<void> {
@@ -372,7 +455,7 @@ export default class ConfigSyncPlugin extends Plugin {
 
 	async previewSync(): Promise<void> {
 		const targets = this.settings.targets.filter((t) => t.enabled);
-		const list = targets.length ? targets : this.currentVaultPath ? [{ path: this.currentVaultPath, name: "current", enabled: true }] : [];
+		const list = targets.length ? targets : this.currentVaultPath ? [this.targetForVault(this.currentVaultPath)] : [];
 		if (!list.length) {
 			new Notice(this.t("notice.noTargets"));
 			return;
@@ -380,7 +463,38 @@ export default class ConfigSyncPlugin extends Plugin {
 		await this.runSync(list, true);
 	}
 
-	private async runSync(targets: VaultTarget[], dryRun: boolean): Promise<SyncReport | null> {
+	/** 互斥执行同步（T10）：同一时刻只允许一个同步/推送进入写入流程 */
+	private async runSync(targets: VaultTarget[], dryRun: boolean, quiet = false): Promise<SyncReport | null> {
+		if (!this.beginOperation(quiet)) return null;
+		this.logSession = this.newLogSession();
+		this.logVault = targets.length === 1 ? targets[0].name : `${targets.length} vaults`;
+		try {
+			return await this.runSyncInner(targets, dryRun);
+		} finally {
+			this.endOperation();
+		}
+	}
+
+	private beginOperation(quiet: boolean): boolean {
+		if (this.operationBusy) {
+			if (!quiet) new Notice(this.t("notice.busy"));
+			return false;
+		}
+		this.operationBusy = true;
+		return true;
+	}
+
+	private endOperation(): void {
+		this.operationBusy = false;
+		this.logSession = "";
+		this.logVault = "";
+	}
+
+	private newLogSession(): string {
+		return `s-${Date.now().toString(36)}`;
+	}
+
+	private async runSyncInner(targets: VaultTarget[], dryRun: boolean): Promise<SyncReport | null> {
 		if (!(await this.ensureHub(false))) return null;
 		if (!targets.length) {
 			new Notice(this.t("notice.noTargets"));
@@ -390,7 +504,13 @@ export default class ConfigSyncPlugin extends Plugin {
 		try {
 			plan = await planSync(
 				this.fs,
-				{ hubPath: this.hubPath, targets, rules: this.rules(), prune: this.settings.pruneExtraneous },
+				{
+					hubPath: this.hubPath,
+					targets,
+					rules: this.rules(),
+					prune: this.settings.pruneExtraneous,
+					settings: this.settings,
+				},
 				this.logger
 			);
 		} catch (e) {
@@ -402,16 +522,37 @@ export default class ConfigSyncPlugin extends Plugin {
 			(acc, p) => acc + p.summary.create + p.summary.update + p.summary.delete,
 			0
 		);
+		const willShowPreview = dryRun || (this.settings.confirmBeforeSync && total > 0);
 
-		if (dryRun || (this.settings.confirmBeforeSync && total > 0)) {
+		// T25：目标库插件版本更高时警告；没有预览弹窗时用 Notice 明确提示
+		const downgradeIds = new Set<string>();
+		for (const vp of plan.plans) {
+			for (const diff of vp.pluginDiffs ?? []) {
+				if (diff.direction === "downgrade") downgradeIds.add(diff.pluginId);
+			}
+		}
+		if (downgradeIds.size && !willShowPreview) {
+			const plugins = [...downgradeIds].sort().join(", ");
+			const key = this.settings.skipPluginDowngrade ? "notice.pluginDowngradeSkipped" : "notice.pluginDowngradeWarning";
+			new Notice(this.t(key, { count: downgradeIds.size, plugins }), 8000);
+		}
+
+		if (willShowPreview) {
 			return new Promise<SyncReport | null>((resolve) => {
-				new PreviewModal(this.app, this.t, plan, async () => {
-					if (dryRun) {
-						resolve(null);
-						return;
-					}
-					resolve(await this.executePlan(plan));
-				}).open();
+				new PreviewModal(
+					this.app,
+					this.t,
+					plan,
+					async () => {
+						if (dryRun) {
+							resolve(null);
+							return;
+						}
+						resolve(await this.executePlan(plan));
+					},
+					// 取消或直接关闭弹窗时同样 resolve，避免 Promise 永远悬挂（T13）
+					() => resolve(null)
+				).open();
 			});
 		}
 
@@ -506,6 +647,7 @@ export default class ConfigSyncPlugin extends Plugin {
 					targets: this.settings.targets,
 					rules: this.rules(),
 					prune: this.settings.pruneExtraneous,
+					settings: this.settings,
 				},
 				new NullLogger()
 			);
@@ -533,17 +675,30 @@ export default class ConfigSyncPlugin extends Plugin {
 	refreshSettingsView(): void {
 		const tab = this.settingsTab;
 		if (!tab) return;
-		try {
-			const el = tab.containerEl;
-			if (!el || !el.isConnected) return;
-			const active = activeDocument.activeElement as HTMLElement | null;
-			if (active?.instanceOf(HTMLElement) && (active.tagName === "INPUT" || active.tagName === "TEXTAREA") && el.contains(active)) {
-				return;
+		const el = tab.containerEl;
+		if (!el || !el.isConnected) return;
+		// 250ms 防抖合并，避免 autoPush 等短时间连续触发整页重绘（T09）
+		if (this.settingsRefreshTimer !== null) return;
+		this.settingsRefreshTimer = setTimer(() => {
+			this.settingsRefreshTimer = null;
+			const current = this.settingsTab;
+			if (!current) return;
+			try {
+				const container = current.containerEl;
+				if (!container || !container.isConnected) return;
+				const active = activeDocument.activeElement as HTMLElement | null;
+				if (
+					active?.instanceOf(HTMLElement) &&
+					(active.tagName === "INPUT" || active.tagName === "TEXTAREA") &&
+					container.contains(active)
+				) {
+					return;
+				}
+				current.update();
+			} catch (e) {
+				debugLog("refreshSettingsView 跳过：", e);
 			}
-			tab.update();
-		} catch (e) {
-			debugLog("refreshSettingsView 跳过：", e);
-		}
+		}, SETTINGS_REFRESH_DEBOUNCE_MS);
 	}
 
 	/* ---------------------------- 备份与导入导出 ---------------------------- */
@@ -611,7 +766,7 @@ export default class ConfigSyncPlugin extends Plugin {
 			new Notice(this.t("notice.noVaultPath"));
 			return;
 		}
-		const zipPath = await pickFile(this.app, ".zip");
+		const zipPath = await pickFile(this.app, ".zip", this.t("picker.zipFile"));
 		if (!zipPath) return;
 		const res = await importConfigZip(this.fs, { zipPath, targetVaultPath: vaultPath, rules: this.rules(), backupBefore: true });
 		new Notice(this.t("notice.imported", { count: res.restored }));
@@ -628,12 +783,27 @@ export default class ConfigSyncPlugin extends Plugin {
 
 	/** 扫描 Hub 与当前库里的插件，刷新勾选列表的数据来源（注意：不要在这里重绘设置页，清单为空时会与 display() 互相触发死循环） */
 	async scanPluginInventory(): Promise<PluginInventoryItem[]> {
-		const dirs: string[] = [];
-		if (this.hubPath && existsSync(this.hubPath)) dirs.push(hubConfigDir(this.hubPath));
+		const dirs: InventoryScanDir[] = [];
+		if (this.hubPath && existsSync(this.hubPath)) {
+			const hubDir = hubConfigDir(this.hubPath);
+			const manifest = await loadHubManifest(this.fs, this.hubPath);
+			if (manifest) {
+				// Hub 的 config/ 里可能残留已卸载插件的旧目录；以 manifest 里仍活跃的插件为准
+				dirs.push({ dir: hubDir, allowIds: manifestPluginIds(manifest) });
+			} else {
+				// 没有有效 manifest 时退回物理扫描（兼容老 Hub / 未初始化场景）
+				dirs.push(hubDir);
+			}
+		}
 		const vaultPath = this.currentVaultPath;
 		if (vaultPath) dirs.push(vaultConfigDir(vaultPath));
 		const items = await scanPluginInventory(this.fs, dirs, [PLUGIN_ID]);
 		this.settings.pluginInventory = items;
+		// 清理已不存在的插件在勾选表里的历史键，避免 pluginSelection 越积越多
+		const currentIds = new Set(items.map((item) => item.id));
+		for (const id of Object.keys(this.settings.pluginSelection)) {
+			if (!currentIds.has(id)) delete this.settings.pluginSelection[id];
+		}
 		await this.saveSettings();
 		return items;
 	}
@@ -648,35 +818,50 @@ export default class ConfigSyncPlugin extends Plugin {
 		return (this.settings.remotes ?? []).filter((r) => r.enabled);
 	}
 
-	/** 远端状态摘要（设置页列表用） */
+	/** 远端状态摘要（设置页列表用），带 60s 缓存，避免每次渲染都发网络请求（T09） */
 	async remoteState(cfg: RemoteConfig): Promise<string> {
+		const cached = this.remoteStateCache.get(cfg.id);
+		if (cached && Date.now() - cached.at < REMOTE_STATE_CACHE_MS) return cached.value;
 		const t = this.t;
 		try {
 			const meta = await getTransport(cfg.kind).readMeta(cfg);
-			if (!meta) return t("remote.state.empty");
-			return t("remote.state.meta", {
-				version: meta.version || "-",
-				at: meta.updatedAt ? new Date(meta.updatedAt).toLocaleString() : "-",
-				size: Math.ceil(meta.bytes / 1024),
-			});
+			const value = !meta
+				? t("remote.state.empty")
+				: t("remote.state.meta", {
+						version: meta.version || "-",
+						at: meta.updatedAt ? new Date(meta.updatedAt).toLocaleString() : "-",
+						size: Math.ceil(meta.bytes / 1024),
+				  });
+			this.remoteStateCache.set(cfg.id, { at: Date.now(), value });
+			return value;
 		} catch (e) {
-			return `${t("remote.state.error")}: ${e instanceof Error ? e.message : String(e)}`;
+			return `${t("remote.state.error")}: ${this.errorText(e)}`;
 		}
+	}
+
+	invalidateRemoteState(id?: string): void {
+		if (id) this.remoteStateCache.delete(id);
+		else this.remoteStateCache.clear();
 	}
 
 	async testRemote(cfg: RemoteConfig): Promise<void> {
 		this.logger.info(`测试远端连接：${cfg.name}（${cfg.kind}）`);
+		assertRemoteOptions(cfg.kind, cfg.options);
 		await getTransport(cfg.kind).test(cfg);
+		this.invalidateRemoteState(cfg.id);
 	}
 
 	async authorizeRemote(cfg: RemoteConfig): Promise<void> {
+		assertRemoteOptions(cfg.kind, cfg.options);
 		await authorizeRemote(cfg);
 		await this.saveSettings();
+		this.invalidateRemoteState(cfg.id);
 	}
 
 	/** 推送本地 Hub 快照到远端 */
 	async pushRemote(cfg: RemoteConfig): Promise<void> {
 		if (!(await this.ensureHub(true))) return;
+		assertRemoteOptions(cfg.kind, cfg.options);
 		try {
 			const res = await pushToRemote(this.fs, getTransport(cfg.kind), cfg, this.hubPath);
 			cfg.lastPushVersion = res.version;
@@ -684,6 +869,7 @@ export default class ConfigSyncPlugin extends Plugin {
 			await this.saveSettings();
 			new Notice(this.t("notice.remotePushed", { name: cfg.name, version: res.version }));
 			this.logger.info(`已推送到远端 ${cfg.name}（${cfg.kind}）：v${res.version}，${res.bytes} 字节`);
+			this.invalidateRemoteState(cfg.id);
 			this.refreshSettingsView();
 		} catch (e) {
 			new Notice(this.errMsg(e));
@@ -696,6 +882,7 @@ export default class ConfigSyncPlugin extends Plugin {
 	 */
 	async pullRemote(cfg: RemoteConfig, opts: { force?: boolean } = {}): Promise<void> {
 		if (!(await this.ensureHub(true))) return;
+		assertRemoteOptions(cfg.kind, cfg.options);
 		try {
 			const res = await pullFromRemote(this.fs, getTransport(cfg.kind), cfg, this.hubPath, {
 				backup: this.settings.remote.backupHub,
@@ -706,6 +893,7 @@ export default class ConfigSyncPlugin extends Plugin {
 			cfg.lastSyncAt = new Date().toISOString();
 			this.invalidateStatus();
 			await this.saveSettings();
+			this.invalidateRemoteState(cfg.id);
 			if (res.comparison === "same") {
 				new Notice(this.t("notice.remoteSame", { version: res.version }));
 				this.refreshSettingsView();
@@ -741,6 +929,19 @@ export default class ConfigSyncPlugin extends Plugin {
 	async removeRemote(id: string): Promise<void> {
 		this.settings.remotes = this.settings.remotes.filter((r) => r.id !== id);
 		await this.saveSettings();
+		this.invalidateRemoteState(id);
+	}
+
+	/** 一键清除所有远端配置里保存的凭据（T17） */
+	async clearAllRemoteCredentials(): Promise<void> {
+		for (const remote of this.settings.remotes) {
+			if (!remote.options) continue;
+			for (const key of SECRET_REMOTE_OPTION_KEYS) delete remote.options[key];
+		}
+		await this.saveSettings();
+		this.invalidateRemoteState();
+		new Notice(this.t("notice.credentialsCleared"));
+		this.refreshSettingsView();
 	}
 
 	/** 启动时检查远端是否有更新（只比较版本，不下载） */
@@ -771,6 +972,15 @@ export default class ConfigSyncPlugin extends Plugin {
 	/* ------------------------- 启动检查 / 自动任务 ------------------------- */
 
 	private async onLayoutReady(): Promise<void> {
+		// 清理上次异常退出遗留的 .cstmp-* 临时文件（T18）
+		try {
+			const cleanupDirs = [this.currentVaultPath ? vaultConfigDir(this.currentVaultPath) : "", this.hubPath].filter(Boolean);
+			for (const dir of cleanupDirs) {
+				if (existsSync(dir)) await cleanupStaleTempFiles(dir);
+			}
+		} catch (e) {
+			debugLog("清理临时文件失败：", e);
+		}
 		await this.refreshTargets();
 		await this.scanPluginInventory();
 		this.lastConfigSignature = this.configSignature(this.currentVaultPath);
@@ -798,9 +1008,10 @@ export default class ConfigSyncPlugin extends Plugin {
 				this.fs,
 				{
 					hubPath: this.hubPath,
-					targets: [{ path: vaultPath, name: path.basename(vaultPath), enabled: true }],
+					targets: [this.targetForVault(vaultPath)],
 					rules: this.rules(),
 					prune: this.settings.pruneExtraneous,
+					settings: this.settings,
 				},
 				new NullLogger()
 			);
@@ -840,7 +1051,7 @@ export default class ConfigSyncPlugin extends Plugin {
 			if (pending !== null) return;
 			pending = setTimer(() => {
 				pending = null;
-				void this.pushCurrentToHub();
+				void this.pushCurrentToHub(true);
 			}, this.settings.autoPushDebounceMs);
 		}, AUTO_PUSH_POLL_MS);
 		this.registerInterval(this.autoPushTimer);
@@ -850,9 +1061,10 @@ export default class ConfigSyncPlugin extends Plugin {
 		if (!vaultPath) return "";
 		const configDir = vaultConfigDir(vaultPath);
 		if (!existsSync(configDir)) return "";
+		const rules = this.rules();
 		let count = 0;
 		let maxMtime = 0;
-		const walk = (dir: string): void => {
+		const walk = (dir: string, prefix: string): void => {
 			let names: string[];
 			try {
 				names = readdirSync(dir);
@@ -862,6 +1074,7 @@ export default class ConfigSyncPlugin extends Plugin {
 			for (const name of names) {
 				if (name === "configsync-hub" || name === "configsync-hub-backups" || name === ".git") continue;
 				const abs = path.join(dir, name);
+				const rel = prefix ? `${prefix}/${name}` : name;
 				let st;
 				try {
 					st = statSync(abs);
@@ -869,29 +1082,37 @@ export default class ConfigSyncPlugin extends Plugin {
 					continue;
 				}
 				if (st.isDirectory()) {
-					walk(abs);
-				} else {
-					count++;
-					if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+					walk(abs, rel);
+					continue;
 				}
+				// 只统计真正参与同步的文件，避免 workspace*.json 等未同步文件频繁触发空推送（T07）
+				if (!rules.isSynced(rel)) continue;
+				count++;
+				if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
 			}
 		};
-		walk(configDir);
+		walk(configDir, "");
 		return `${count}:${maxMtime}`;
 	}
 
 	setupPeriodicSync(): void {
 		const minutes = this.settings.periodicSyncMinutes;
 		if (!minutes || minutes <= 0) return;
-		const id = setRepeating(() => void this.syncAll(), minutes * 60 * 1000);
+		const id = setRepeating(() => void this.syncAll(true), minutes * 60 * 1000);
 		this.registerInterval(id);
 	}
 
 	/* ------------------------------ 杂项 ------------------------------ */
 
+	/** 把错误转成当前语言文本（ConfigSyncError 带可翻译错误码） */
+	errorText(e: unknown): string {
+		if (e instanceof ConfigSyncError) return this.t(e.code, e.params);
+		return e instanceof Error ? e.message : String(e);
+	}
+
 	errMsg(e: unknown): string {
-		const msg = e instanceof Error ? e.message : String(e);
-		return this.t("err.unknown", { msg });
+		if (e instanceof ConfigSyncError) return this.t(e.code, e.params);
+		return this.t("err.unknown", { msg: this.errorText(e) });
 	}
 
 	/** 供设置页/命令使用的快捷入口 */

@@ -15,7 +15,8 @@ import { hubConfigDir, hubManifestPath, MANIFEST_NAME } from "../paths";
 import { HubManifest, RemoteConfig, RemoteSnapshotMeta } from "../types";
 import { loadHubManifest } from "../manifest";
 import { normalizeRel } from "../rules";
-import { RemoteComparison, RemoteTransport } from "./types";
+import { compareVersions, RemoteComparison, RemoteTransport } from "./types";
+import { csError } from "../errors";
 
 export const SNAPSHOT_NAME = "configsync-hub.zip";
 export const REMOTE_META_NAME = "configsync-hub.meta.json";
@@ -78,20 +79,28 @@ export interface HubSnapshot {
 
 /** 把 Hub 打包成快照 + meta */
 export async function packHubSnapshot(fs: FsApi, hubPath: string): Promise<HubSnapshot> {
-	if (!hubPath) throw new Error("未设置 Hub 目录");
+	if (!hubPath) throw csError("err.hubNotSet", "未设置 Hub 目录");
 	const manifest = await loadHubManifest(fs, hubPath);
-	if (!manifest) throw new Error("Hub 中没有有效的 manifest.json，请先初始化 Hub");
+	if (!manifest) throw csError("err.manifestInvalid", "Hub 中没有有效的 manifest.json，请先初始化 Hub");
 
 	const files = await collectHubFiles(fs, hubPath);
-	if (!files.length) throw new Error("Hub 为空，无法生成快照");
+	if (!files.length) throw csError("err.hubEmpty", "Hub 为空，无法生成快照");
 
 	const entries: ZipEntryInput[] = [];
+	const failed: string[] = [];
 	for (const f of files) {
 		try {
 			entries.push({ name: f.rel, data: await fs.readFile(f.abs) });
-		} catch {
-			/* 单文件失败不阻断 */
+		} catch (e) {
+			failed.push(`${f.rel}（${e instanceof Error ? e.message : String(e)}）`);
 		}
+	}
+	if (failed.length) {
+		// 半成品快照会在别人拉取时被 clean 掉缺失文件，这里必须整体失败（T06）
+		throw csError("err.packFailed", `打包 Hub 快照失败：${failed.length} 个文件无法读取，例如 ${failed[0]}`, {
+			count: failed.length,
+			sample: failed[0],
+		});
 	}
 	const snapshot = createZip(entries);
 	const meta: RemoteSnapshotMeta = {
@@ -121,7 +130,7 @@ export async function unpackHubSnapshot(
 	opts: { clean?: boolean } = {}
 ): Promise<UnpackResult> {
 	const entries = readZip(data);
-	if (!entries.length) throw new Error("远端快照为空或格式错误");
+	if (!entries.length) throw csError("err.snapshotInvalid", "远端快照为空或格式错误");
 	const clean = opts.clean !== false;
 
 	let written = 0;
@@ -170,12 +179,20 @@ export async function backupHub(fs: FsApi, hubPath: string): Promise<string | nu
 	const files = await collectHubFiles(fs, hubPath);
 	if (!files.length) return null;
 	const entries: ZipEntryInput[] = [];
+	const failed: string[] = [];
 	for (const f of files) {
 		try {
 			entries.push({ name: f.rel, data: await fs.readFile(f.abs) });
-		} catch {
-			/* 忽略 */
+		} catch (e) {
+			failed.push(`${f.rel}（${e instanceof Error ? e.message : String(e)}）`);
 		}
+	}
+	if (failed.length) {
+		// 备份不完整时继续拉取覆盖会有丢配置风险，直接中止本次拉取
+		throw csError("err.backupHubFailed", `备份 Hub 失败：${failed.length} 个文件无法读取，例如 ${failed[0]}`, {
+			count: failed.length,
+			sample: failed[0],
+		});
 	}
 	const dir = path.join(hubPath, REMOTE_BACKUP_DIR);
 	await fs.mkdirp(dir);
@@ -232,17 +249,10 @@ export async function planRemote(fs: FsApi, transport: RemoteTransport, cfg: Rem
 	const local = await loadHubManifest(fs, hubPath);
 	const remoteMeta = await transport.readMeta(cfg);
 	return {
-		comparison: compare(local?.configVersion, remoteMeta?.version),
+		comparison: compareVersions(local?.configVersion, remoteMeta?.version),
 		localVersion: local?.configVersion,
 		remoteMeta,
 	};
-}
-
-function compare(local?: string, remote?: string): RemoteComparison {
-	if (!remote) return "empty";
-	if (!local) return "remote-newer";
-	if (local === remote) return "same";
-	return remote > local ? "remote-newer" : "local-newer";
 }
 
 export interface RemotePushResult {
@@ -283,12 +293,27 @@ export async function pullFromRemote(
 	opts: { backup?: boolean; clean?: boolean; force?: boolean; keepBackups?: number } = {}
 ): Promise<RemotePullResult> {
 	const plan = await planRemote(fs, transport, cfg, hubPath);
-	if (plan.comparison === "empty") throw new Error("远端还没有快照，请先从本机推送一次");
+	if (plan.comparison === "empty") throw csError("err.remoteEmpty", "远端还没有快照，请先从本机推送一次");
 	if (plan.comparison === "same" && !opts.force) {
 		return { version: plan.remoteMeta?.version ?? "", written: 0, removed: 0, comparison: "same" };
 	}
+	if (plan.comparison === "local-newer" && !opts.force) {
+		throw csError(
+			"err.pullLocalNewer",
+			`本地 Hub 版本（${plan.localVersion ?? "-"}）比远端（${plan.remoteMeta?.version ?? "-"}）新，已取消拉取；如确认要用远端覆盖，请使用「强制拉取」`,
+			{ local: plan.localVersion ?? "-", remote: plan.remoteMeta?.version ?? "-" }
+		);
+	}
 
 	const downloaded = await transport.download(cfg);
+	const expectedBytes = downloaded.meta?.bytes;
+	if (typeof expectedBytes === "number" && expectedBytes > 0 && downloaded.data.length !== expectedBytes) {
+		throw csError(
+			"err.snapshotSizeMismatch",
+			`快照大小与 meta 不一致（meta 记录 ${expectedBytes} 字节，实际 ${downloaded.data.length} 字节），已中止拉取`,
+			{ expected: expectedBytes, actual: downloaded.data.length }
+		);
+	}
 	let backupPath: string | null = null;
 	if (opts.backup !== false) backupPath = await backupHub(fs, hubPath);
 

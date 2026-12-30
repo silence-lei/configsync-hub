@@ -8,8 +8,9 @@
 import { RemoteConfig, RemoteSnapshotMeta } from "../../core/types";
 import { RemoteTransport } from "../../core/remote/types";
 import { http, httpBuffer } from "./http";
-import { authorize, OAuthClient, refresh } from "./oauth";
+import { authorize, OAuthClient, refresh, tokenExpiringSoon } from "./oauth";
 import { SnapshotZipName } from "./consts";
+import { csError } from "../../core/errors";
 
 const AUTHORIZE_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize";
 const TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
@@ -38,17 +39,23 @@ function contentUrl(cfg: RemoteConfig, name: string): string {
 
 async function withToken(cfg: RemoteConfig, fn: (token: string) => Promise<void>): Promise<void> {
 	const o = cfg.options ?? {};
-	const access = o["accessToken"];
-	if (!access) throw new Error("尚未授权，请先点击「连接 / 授权」");
+	if (!o["accessToken"]) throw csError("err.notAuthorized", "尚未授权，请先点击「连接 / 授权」");
+	const refreshTokens = async (): Promise<string> => {
+		const tokens = await refresh(clientOf(cfg), o["refreshToken"]);
+		o["accessToken"] = tokens.accessToken;
+		if (tokens.refreshToken) o["refreshToken"] = tokens.refreshToken;
+		if (tokens.expiresAt) o["expiresAt"] = String(tokens.expiresAt);
+		else delete o["expiresAt"];
+		return tokens.accessToken;
+	};
+	let access = o["accessToken"];
+	if (tokenExpiringSoon(o)) access = await refreshTokens();
 	try {
 		await fn(access);
 	} catch (e) {
 		const msg = e instanceof Error ? e.message : String(e);
 		if (!/401|403/.test(msg) || !o["refreshToken"]) throw e;
-		const tokens = await refresh(clientOf(cfg), o["refreshToken"]);
-		o["accessToken"] = tokens.accessToken;
-		if (tokens.refreshToken) o["refreshToken"] = tokens.refreshToken;
-		await fn(tokens.accessToken);
+		await fn(await refreshTokens());
 	}
 }
 
@@ -60,7 +67,12 @@ async function putFile(cfg: RemoteConfig, name: string, data: Buffer): Promise<v
 			body: data,
 			timeoutMs: 180000,
 		});
-		if (!res.ok) throw new Error(`上传失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`);
+		if (!res.ok) {
+			throw csError("err.uploadFailed", `上传失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`, {
+				status: res.status,
+				detail: res.text.slice(0, 200),
+			});
+		}
 	});
 }
 
@@ -72,7 +84,9 @@ async function getFile(cfg: RemoteConfig, name: string): Promise<Buffer | null> 
 			result = null;
 			return;
 		}
-		if (res.status !== 200) throw new Error(`下载失败（HTTP ${res.status}）`);
+		if (res.status !== 200) {
+			throw csError("err.downloadFailed", `下载失败（HTTP ${res.status}）`, { status: res.status });
+		}
 		result = res.buffer;
 	});
 	return result;
@@ -96,7 +110,7 @@ export const oneDriveTransport: RemoteTransport = {
 	async download(cfg: RemoteConfig): Promise<{ meta: RemoteSnapshotMeta; data: Buffer }> {
 		const meta = await readMeta(cfg);
 		const data = await getFile(cfg, zipName(cfg));
-		if (!data) throw new Error("云端没有找到快照文件");
+		if (!data) throw csError("err.cloudNoSnapshot", "云端没有找到快照文件");
 		return { meta: meta ?? { version: "", updatedAt: new Date().toISOString(), bytes: data.length, fileCount: 0 }, data };
 	},
 
@@ -108,16 +122,22 @@ export const oneDriveTransport: RemoteTransport = {
 	async test(cfg: RemoteConfig): Promise<void> {
 		await withToken(cfg, async (token) => {
 			const res = await http(`${GRAPH}/me`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 20000 });
-			if (!res.ok) throw new Error(`连接失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`);
+			if (!res.ok) {
+				throw csError("err.connectFailed", `连接失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`, {
+					status: res.status,
+					detail: res.text.slice(0, 200),
+				});
+			}
 		});
 	},
 };
 
 export async function authorizeOneDrive(cfg: RemoteConfig): Promise<void> {
 	const client = clientOf(cfg);
-	if (!client.clientId) throw new Error("请先填写 Application (client) ID");
+	if (!client.clientId) throw csError("err.onedriveClientIdRequired", "请先填写 Application (client) ID");
 	const tokens = await authorize(client);
 	cfg.options["accessToken"] = tokens.accessToken;
 	if (tokens.refreshToken) cfg.options["refreshToken"] = tokens.refreshToken;
+	if (tokens.expiresAt) cfg.options["expiresAt"] = String(tokens.expiresAt);
 	cfg.options["authorizedAt"] = new Date().toISOString();
 }

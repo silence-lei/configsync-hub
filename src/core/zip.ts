@@ -7,6 +7,7 @@
  */
 
 import { deflateRawSync, inflateRawSync } from "zlib";
+import { csError } from "./errors";
 
 type Zlib = {
 	deflateRawSync(d: Buffer): Buffer;
@@ -133,17 +134,53 @@ export function createZip(entries: ZipEntryInput[], now: Date = new Date()): Buf
 
 /* ------------------------------ 读取 ------------------------------ */
 
-export function readZip(buf: Buffer): ZipEntryOutput[] {
+export interface ReadZipOptions {
+	/** 最多允许的条目数（防 zip bomb），默认 10000 */
+	maxEntries?: number;
+	/** 解压后的总字节上限（防 zip bomb），默认 256 MB */
+	maxTotalBytes?: number;
+}
+
+const DEFAULT_MAX_ENTRIES = 10000;
+const DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024;
+
+/**
+ * 校验 zip 条目名是否安全：
+ * 拒绝空名、空字节、绝对路径、Windows 盘符、以及任何 `..` 路径段。
+ * 反斜杠按分隔符处理，避免在 Windows 上绕过检查。
+ */
+export function isSafeZipEntryName(name: string): boolean {
+	if (!name || name.length > 4096 || name.includes("\0")) return false;
+	const normalized = name.replace(/\\/g, "/");
+	if (normalized.startsWith("/")) return false;
+	if (/^[A-Za-z]:/.test(normalized)) return false;
+	return normalized.split("/").every((part) => part !== "..");
+}
+
+export function readZip(buf: Buffer, opts: ReadZipOptions = {}): ZipEntryOutput[] {
+	if (buf.length < 22) throw csError("err.zipTooShort", "不是有效的 zip 文件（长度不足）");
 	const eocdIdx = findSignature(buf, 0x06054b50, buf.length - 4, Math.max(0, buf.length - 65557));
-	if (eocdIdx < 0) throw new Error("不是有效的 zip 文件（未找到 EOCD）");
+	if (eocdIdx < 0) throw csError("err.zipNoEocd", "不是有效的 zip 文件（未找到 EOCD）");
 	const count = buf.readUInt16LE(eocdIdx + 10);
-	let cdOffset = buf.readUInt32LE(eocdIdx + 16);
+	const maxEntries = opts.maxEntries ?? DEFAULT_MAX_ENTRIES;
+	if (count > maxEntries) {
+		throw csError("err.zipTooManyEntries", `zip 条目数量超过上限（${count} > ${maxEntries}）`, {
+			count,
+			max: maxEntries,
+		});
+	}
+	const maxTotalBytes = opts.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
+	const cdOffset = buf.readUInt32LE(eocdIdx + 16);
+	if (cdOffset >= buf.length) throw csError("err.zipCorrupt", "zip 中央目录偏移越界");
 
 	const out: ZipEntryOutput[] = [];
 	const z = getZlib();
 	let cursor = cdOffset;
+	let totalBytes = 0;
 	for (let i = 0; i < count; i++) {
-		if (buf.readUInt32LE(cursor) !== 0x02014b50) throw new Error("zip 中央目录损坏");
+		if (cursor + 46 > buf.length) throw csError("err.zipCorrupt", "zip 中央目录损坏");
+		if (buf.readUInt32LE(cursor) !== 0x02014b50) throw csError("err.zipCorrupt", "zip 中央目录损坏");
+		const crc = buf.readUInt32LE(cursor + 16);
 		const method = buf.readUInt16LE(cursor + 10);
 		const compSize = buf.readUInt32LE(cursor + 20);
 		const uncompSize = buf.readUInt32LE(cursor + 24);
@@ -151,22 +188,35 @@ export function readZip(buf: Buffer): ZipEntryOutput[] {
 		const extraLen = buf.readUInt16LE(cursor + 30);
 		const commentLen = buf.readUInt16LE(cursor + 32);
 		const localOffset = buf.readUInt32LE(cursor + 42);
+		if (cursor + 46 + nameLen + extraLen + commentLen > buf.length) {
+			throw csError("err.zipCorrupt", "zip 中央目录损坏");
+		}
 		const name = buf.toString("utf8", cursor + 46, cursor + 46 + nameLen);
+		if (!isSafeZipEntryName(name)) throw csError("err.zipUnsafeEntry", `zip 条目路径不安全：${name}`, { name });
 		cursor += 46 + nameLen + extraLen + commentLen;
 
+		// 解压前先按声明大小做上限检查，避免 zip bomb 先把内存吃满
+		if (uncompSize > maxTotalBytes || totalBytes + uncompSize > maxTotalBytes) {
+			throw csError("err.zipTooLarge", `zip 解压总大小超过上限（${maxTotalBytes} 字节）`, { max: maxTotalBytes });
+		}
+
+		if (localOffset + 30 > buf.length) throw csError("err.zipCorrupt", "zip 本地文件头越界");
 		const localNameLen = buf.readUInt16LE(localOffset + 26);
 		const localExtraLen = buf.readUInt16LE(localOffset + 28);
 		const dataStart = localOffset + 30 + localNameLen + localExtraLen;
+		if (dataStart + compSize > buf.length) throw csError("err.zipEntryOutOfRange", `条目 ${name} 数据越界`, { name });
 		let data = buf.subarray(dataStart, dataStart + compSize);
 		if (method === 8) {
-			if (!z) throw new Error("当前环境不支持解压 deflate 条目");
+			if (!z) throw csError("err.zipNoZlib", "当前环境不支持解压 deflate 条目");
 			data = z.inflateRawSync(Buffer.from(data));
 		} else if (method !== 0) {
-			throw new Error(`不支持的压缩方式：${method}`);
+			throw csError("err.zipUnsupportedMethod", `不支持的压缩方式：${method}`, { method });
 		}
-		if (uncompSize && data.length !== uncompSize) {
-			throw new Error(`条目 ${name} 解压后大小不符`);
+		if (data.length !== uncompSize) {
+			throw csError("err.zipSizeMismatch", `条目 ${name} 解压后大小不符`, { name });
 		}
+		totalBytes += data.length;
+		if (crc32(data) !== crc) throw csError("err.zipCrcMismatch", `条目 ${name} CRC 校验失败`, { name });
 		out.push({ name, data: Buffer.from(data) });
 	}
 	return out;

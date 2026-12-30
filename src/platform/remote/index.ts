@@ -9,6 +9,7 @@ import { authorizeGoogleDrive, googleDriveTransport } from "./googledrive";
 import { authorizeOneDrive, oneDriveTransport } from "./onedrive";
 import { webdavTransport } from "./webdav";
 import { localTransport } from "./local";
+import { csError } from "../../core/errors";
 
 export interface RemoteFieldSpec {
 	key: string;
@@ -136,7 +137,7 @@ const TRANSPORTS: Record<RemoteKind, RemoteTransport> = {
 
 export function getTransport(kind: RemoteKind): RemoteTransport {
 	const t = TRANSPORTS[kind];
-	if (!t) throw new Error(`不支持的远端类型：${kind}`);
+	if (!t) throw csError("err.remoteKindUnsupported", `不支持的远端类型：${kind}`, { kind });
 	return t;
 }
 
@@ -150,7 +151,7 @@ export async function authorizeRemote(cfg: RemoteConfig): Promise<void> {
 			await authorizeOneDrive(cfg);
 			return;
 		default:
-			throw new Error("该类型不需要 OAuth 授权，直接填写凭据即可");
+			throw csError("err.oauthNotNeeded", "该类型不需要 OAuth 授权，直接填写凭据即可");
 	}
 }
 

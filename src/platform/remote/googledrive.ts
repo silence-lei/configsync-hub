@@ -8,8 +8,9 @@
 import { RemoteConfig, RemoteSnapshotMeta } from "../../core/types";
 import { RemoteTransport } from "../../core/remote/types";
 import { http, httpBuffer } from "./http";
-import { authorize, OAuthClient, refresh } from "./oauth";
+import { authorize, OAuthClient, refresh, tokenExpiringSoon } from "./oauth";
 import { SnapshotZipName } from "./consts";
+import { csError } from "../../core/errors";
 
 const AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -37,20 +38,26 @@ function zipName(cfg: RemoteConfig): string {
 	return (cfg.options?.["path"] || SnapshotZipName).replace(/^\/+/, "");
 }
 
-/** 有 token 就用，必要时用 refresh token 续期并把新 token 写回 cfg */
+/** 有 token 就用；按 expiresAt 提前续期，401/403 时被动续期兜底并把新 token 写回 cfg */
 async function withToken(cfg: RemoteConfig, fn: (token: string) => Promise<void>): Promise<void> {
 	const o = cfg.options ?? {};
-	const access = o["accessToken"];
-	if (!access) throw new Error("尚未授权，请先点击「连接 / 授权」");
+	if (!o["accessToken"]) throw csError("err.notAuthorized", "尚未授权，请先点击「连接 / 授权」");
+	const refreshTokens = async (): Promise<string> => {
+		const tokens = await refresh(clientOf(cfg), o["refreshToken"]);
+		o["accessToken"] = tokens.accessToken;
+		if (tokens.refreshToken) o["refreshToken"] = tokens.refreshToken;
+		if (tokens.expiresAt) o["expiresAt"] = String(tokens.expiresAt);
+		else delete o["expiresAt"];
+		return tokens.accessToken;
+	};
+	let access = o["accessToken"];
+	if (tokenExpiringSoon(o)) access = await refreshTokens();
 	try {
 		await fn(access);
 	} catch (e) {
 		const msg = e instanceof Error ? e.message : String(e);
 		if (!/401|403/.test(msg) || !o["refreshToken"]) throw e;
-		const tokens = await refresh(clientOf(cfg), o["refreshToken"]);
-		o["accessToken"] = tokens.accessToken;
-		if (tokens.refreshToken) o["refreshToken"] = tokens.refreshToken;
-		await fn(tokens.accessToken);
+		await fn(await refreshTokens());
 	}
 }
 
@@ -59,7 +66,12 @@ async function findByName(cfg: RemoteConfig, token: string, name: string, folder
 	const q = encodeURIComponent(`name='${name.replace(/'/g, "\\'")}'`);
 	const url = `${API}/files?${space}q=${q}&fields=files(id,name)&pageSize=5`;
 	const res = await http(url, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 20000 });
-	if (!res.ok) throw new Error(`查询云端文件失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`);
+	if (!res.ok) {
+		throw csError("err.driveListFailed", `查询云端文件失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`, {
+			status: res.status,
+			detail: res.text.slice(0, 200),
+		});
+	}
 	const json = res.json() as { files?: { id: string; name: string }[] };
 	return json.files?.[0]?.id ?? null;
 }
@@ -90,7 +102,12 @@ async function putFile(cfg: RemoteConfig, name: string, data: Buffer, contentTyp
 			body,
 			timeoutMs: 180000,
 		});
-		if (!res.ok) throw new Error(`上传失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`);
+		if (!res.ok) {
+			throw csError("err.uploadFailed", `上传失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`, {
+				status: res.status,
+				detail: res.text.slice(0, 200),
+			});
+		}
 	});
 }
 
@@ -104,7 +121,9 @@ async function getFile(cfg: RemoteConfig, name: string): Promise<Buffer | null> 
 			return;
 		}
 		const res = await httpBuffer(`${API}/files/${id}?alt=media`, { headers: { authorization: `Bearer ${token}` }, timeoutMs: 180000 });
-		if (res.status !== 200) throw new Error(`下载失败（HTTP ${res.status}）`);
+		if (res.status !== 200) {
+			throw csError("err.downloadFailed", `下载失败（HTTP ${res.status}）`, { status: res.status });
+		}
 		result = res.buffer;
 	});
 	return result;
@@ -128,7 +147,7 @@ export const googleDriveTransport: RemoteTransport = {
 	async download(cfg: RemoteConfig): Promise<{ meta: RemoteSnapshotMeta; data: Buffer }> {
 		const meta = await readMeta(cfg);
 		const data = await getFile(cfg, zipName(cfg));
-		if (!data) throw new Error("云端没有找到快照文件");
+		if (!data) throw csError("err.cloudNoSnapshot", "云端没有找到快照文件");
 		return {
 			meta: meta ?? { version: "", updatedAt: new Date().toISOString(), bytes: data.length, fileCount: 0 },
 			data,
@@ -146,7 +165,12 @@ export const googleDriveTransport: RemoteTransport = {
 				headers: { authorization: `Bearer ${token}` },
 				timeoutMs: 20000,
 			});
-			if (!res.ok) throw new Error(`连接失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`);
+			if (!res.ok) {
+				throw csError("err.connectFailed", `连接失败（HTTP ${res.status}）: ${res.text.slice(0, 200)}`, {
+					status: res.status,
+					detail: res.text.slice(0, 200),
+				});
+			}
 		});
 	},
 };
@@ -154,10 +178,11 @@ export const googleDriveTransport: RemoteTransport = {
 /** 触发 OAuth 授权并把 token 写回 cfg.options */
 export async function authorizeGoogleDrive(cfg: RemoteConfig): Promise<void> {
 	const client = clientOf(cfg);
-	if (!client.clientId) throw new Error("请先填写 OAuth Client ID");
+	if (!client.clientId) throw csError("err.googleClientIdRequired", "请先填写 OAuth Client ID");
 	const tokens = await authorize(client);
 	cfg.options["accessToken"] = tokens.accessToken;
 	if (tokens.refreshToken) cfg.options["refreshToken"] = tokens.refreshToken;
+	if (tokens.expiresAt) cfg.options["expiresAt"] = String(tokens.expiresAt);
 	cfg.options["authorizedAt"] = new Date().toISOString();
 }
 

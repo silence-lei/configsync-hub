@@ -68,9 +68,9 @@ function pickViaInput(directory: boolean, accept?: string): Promise<string | nul
 	});
 }
 
-/** 选择目录；返回绝对路径，取消返回 null */
-export async function pickDirectory(app?: App): Promise<string | null> {
-	const opts = { kind: "directory" as const, prompt: "选择目录（作为配置中枢 Hub）" };
+/** 选择目录；返回绝对路径，取消返回 null。prompt 由调用方传入已翻译文案 */
+export async function pickDirectory(app: App | undefined, prompt: string): Promise<string | null> {
+	const opts = { kind: "directory" as const, prompt };
 
 	const viaApi = pickViaElectronDialog(app, opts);
 	if (viaApi !== undefined) return viaApi;
@@ -81,10 +81,10 @@ export async function pickDirectory(app?: App): Promise<string | null> {
 	return pickViaInput(true);
 }
 
-/** 选择单个文件；返回绝对路径，取消返回 null */
-export async function pickFile(app: App | undefined, accept?: string): Promise<string | null> {
+/** 选择单个文件；返回绝对路径，取消返回 null。prompt 由调用方传入已翻译文案 */
+export async function pickFile(app: App | undefined, accept: string, prompt: string): Promise<string | null> {
 	const ext = (accept || "").replace(/^\./, "") || "zip";
-	const opts = { kind: "file" as const, ext, prompt: "选择 zip 文件" };
+	const opts = { kind: "file" as const, ext, prompt };
 
 	const viaApi = pickViaElectronDialog(app, opts);
 	if (viaApi !== undefined) return viaApi;

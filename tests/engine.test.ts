@@ -5,10 +5,11 @@ import * as path from "node:path";
 import { MemoryFs } from "./memoryFs";
 import { defaultSettings } from "../src/core/types";
 import { buildRuleSet } from "../src/core/rules";
-import { applyPlan, planSync, pushToHub, checkHub, vaultStatus, readVaultState, markVaultSynced, pruneHubManifestBackups } from "../src/core/engine";
+import { applyPlan, planSync, pushToHub, checkHub, vaultStatus, readVaultState, markVaultSynced, pruneHubManifestBackups, countHubManifestBackups } from "../src/core/engine";
 import { listBackups, restoreBackup } from "../src/core/backup";
 import { readZip } from "../src/core/zip";
 import { NullLogger } from "../src/core/logger";
+import { ConfigSyncError } from "../src/core/errors";
 
 const SOURCE = "/vaults/master";
 const TARGET = "/vaults/notes";
@@ -278,4 +279,179 @@ test("Hub 健康检查", async () => {
 	const ok = await checkHub(fs, HUB);
 	assert.equal(ok.ok, true);
 	assert.equal(ok.manifest?.files.length, 8);
+});
+
+test("T06：单个 Hub 文件缺失时该库部分成功，其余文件继续写入", async () => {
+	const fs = new MemoryFs();
+	seedSource(fs);
+	seedTarget(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+
+	// 删掉 Hub 里一个文件，让对应写入失败
+	await fs.remove(path.join(HUB, "config/plugins/templater/main.js"));
+
+	const plan = await planSync(fs, { hubPath: HUB, targets: s.targets, rules, prune: false }, new NullLogger());
+	const report = await applyPlan(fs, plan, { hubPath: HUB, backup: s.backup, dryRun: false, rules, logger: new NullLogger() });
+
+	const res = report.results[0];
+	assert.equal(res.status, "partial");
+	assert.ok(res.written > 0, "其他文件应继续写入");
+	assert.ok(res.failedFiles?.some((f) => f.path === "plugins/templater/main.js"));
+	assert.equal(report.totals.failed, 1);
+	assert.equal(fs.has(path.join(TARGET, ".obsidian/plugins/templater/main.js")), false);
+	assert.equal(fs.has(path.join(TARGET, ".obsidian/hotkeys.json")), true, "无关文件不应被拖累");
+	const state = await readVaultState(fs, TARGET);
+	assert.equal(state.lastSyncVersion, undefined, "部分成功不应标记为该版本已同步");
+});
+
+test("T06：删除失败会记入失败明细而不是静默成功", async () => {
+	class DeleteFailFs extends MemoryFs {
+		failRemove: string | null = null;
+		async remove(p: string): Promise<void> {
+			if (this.failRemove && p === this.failRemove) throw new Error("EACCES");
+			return super.remove(p);
+		}
+	}
+	const fs = new DeleteFailFs();
+	seedSource(fs);
+	seedTarget(fs);
+	fs.seed(path.join(TARGET, ".obsidian/snippets/old.css"), ".old{}");
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+
+	const plan = await planSync(fs, { hubPath: HUB, targets: s.targets, rules, prune: true }, new NullLogger());
+	fs.failRemove = path.join(TARGET, ".obsidian/snippets/old.css");
+	const report = await applyPlan(fs, plan, { hubPath: HUB, backup: s.backup, dryRun: false, rules, logger: new NullLogger() });
+
+	const res = report.results[0];
+	assert.equal(res.status, "partial");
+	assert.ok(res.failedFiles?.some((f) => f.path === "snippets/old.css"));
+	assert.equal(fs.has(path.join(TARGET, ".obsidian/snippets/old.css")), true);
+});
+
+test("T07：内容未变时推送不推进版本也不归档；有变更才递增", async () => {
+	const fs = new MemoryFs();
+	seedSource(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	assert.equal(defaultSettings().hubManifestAutoPrune, true, "默认应开启历史自动清理");
+
+	const p1 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	assert.equal(p1.configVersion.split("-")[1], "1");
+	assert.equal(await countHubManifestBackups(fs, HUB), 0);
+
+	const p2 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	assert.equal(p2.configVersion, p1.configVersion, "内容未变不应推进版本");
+	assert.equal(p2.copied, 0);
+	assert.equal(await countHubManifestBackups(fs, HUB), 0, "内容未变不应归档旧 manifest");
+
+	fs.seed(path.join(SOURCE, ".obsidian/hotkeys.json"), JSON.stringify({ a: 2 }));
+	const p3 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	assert.notEqual(p3.configVersion, p1.configVersion);
+	assert.equal(await countHubManifestBackups(fs, HUB), 1);
+});
+
+test("T08：推送复用上一版 manifest 指纹，未变更文件不再读盘", async () => {
+	class FailingReadFs extends MemoryFs {
+		failPath: string | null = null;
+		async readFile(p: string): Promise<Buffer> {
+			if (this.failPath && p === this.failPath) throw new Error("EACCES");
+			return super.readFile(p);
+		}
+	}
+	const fs = new FailingReadFs();
+	seedSource(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	const p1 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	// 第二次推送时把源库某个未变更文件设为“读不了”：命中指纹快速通道就不该去读它
+	fs.failPath = path.join(SOURCE, ".obsidian/hotkeys.json");
+	const p2 = await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	assert.equal(p2.configVersion, p1.configVersion);
+	assert.equal(p2.copied, 0);
+});
+
+test("T14：核心错误携带可翻译错误码", async () => {
+	const fs = new MemoryFs();
+	seedSource(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	await assert.rejects(
+		() => pushToHub(fs, { hubPath: "", sourceVaultPath: SOURCE, rules }, new NullLogger()),
+		(e: unknown) => e instanceof ConfigSyncError && e.code === "err.hubNotSet"
+	);
+	await assert.rejects(
+		() => planSync(fs, { hubPath: "/empty-hub", targets: s.targets, rules, prune: false }, new NullLogger()),
+		(e: unknown) => e instanceof ConfigSyncError && e.code === "err.manifestInvalid"
+	);
+	const health = await checkHub(fs, "/empty-hub");
+	assert.equal(health.key, "hub.health.dirMissing");
+});
+
+test("T20：planSync 按目标库 overrides 生成该库变更", async () => {
+	const fs = new MemoryFs();
+	seedSource(fs);
+	seedTarget(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+
+	s.targets[0].overrides = {
+		categories: { snippets: false },
+		excludedPlugins: ["dataview"],
+		excludedPaths: ["themes/**"],
+	};
+	const plan = await planSync(
+		fs,
+		{ hubPath: HUB, targets: s.targets, rules, prune: false, settings: s },
+		new NullLogger()
+	);
+	const vp = plan.plans[0];
+	const paths = vp.changes.filter((c) => c.action !== "skip").map((c) => c.path);
+	assert.ok(!paths.some((p) => p.startsWith("plugins/dataview/")), "按库排除的插件不应进入该库计划");
+	assert.ok(!paths.some((p) => p.startsWith("snippets/")), "按库关闭的类别不应进入该库计划");
+	assert.ok(!paths.some((p) => p.startsWith("themes/")), "按库排除的路径不应进入该库计划");
+	assert.ok(paths.includes("plugins/templater/main.js"));
+	assert.ok(paths.includes("hotkeys.json"));
+});
+
+test("T25：目标库插件版本更高时标记降级，开启跳过后不动该插件", async () => {
+	const fs = new MemoryFs();
+	seedSource(fs);
+	seedTarget(fs);
+	const s = makeSettings();
+	const rules = buildRuleSet(s);
+	await pushToHub(fs, { hubPath: HUB, sourceVaultPath: SOURCE, rules }, new NullLogger());
+	// 目标库已安装比 Hub 更新的 dataview
+	fs.seed(
+		path.join(TARGET, ".obsidian/plugins/dataview/manifest.json"),
+		JSON.stringify({ id: "dataview", version: "9.9.9" })
+	);
+
+	const plan = await planSync(
+		fs,
+		{ hubPath: HUB, targets: s.targets, rules, prune: true, settings: s },
+		new NullLogger()
+	);
+	const vp = plan.plans[0];
+	const diff = vp.pluginDiffs?.find((d) => d.pluginId === "dataview");
+	assert.equal(diff?.direction, "downgrade");
+	assert.equal(diff?.hubVersion, "1.2.3");
+	assert.equal(diff?.localVersion, "9.9.9");
+	assert.equal(vp.skippedPlugins, undefined);
+	assert.ok(vp.changes.some((c) => c.path === "plugins/dataview/main.js" && c.action !== "skip"));
+
+	s.skipPluginDowngrade = true;
+	const plan2 = await planSync(
+		fs,
+		{ hubPath: HUB, targets: s.targets, rules, prune: true, settings: s },
+		new NullLogger()
+	);
+	const vp2 = plan2.plans[0];
+	assert.deepEqual(vp2.skippedPlugins, ["dataview"]);
+	assert.ok(!vp2.changes.some((c) => c.path.startsWith("plugins/dataview/")), "跳过的插件绝不能产生创建/更新/删除");
+	assert.ok(vp2.changes.some((c) => c.path === "plugins/templater/main.js"));
 });

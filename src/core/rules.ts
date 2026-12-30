@@ -4,7 +4,7 @@
  * 纯函数模块，不依赖文件系统，便于单元测试。
  */
 
-import { ConfigSyncSettings, SyncCategoryId } from "./types";
+import { CATEGORIES, ConfigSyncSettings, SyncCategoryId, TargetRuleOverrides } from "./types";
 import { BACKUP_DIR_NAME, SELF_STATE_DIR } from "./paths";
 
 export { BACKUP_DIR_NAME, SELF_STATE_DIR };
@@ -113,12 +113,20 @@ export interface RuleSet {
 	excludedBy(rel: string): ExclusionReason;
 }
 
-/** 由设置构建规则集 */
-export function buildRuleSet(settings: ConfigSyncSettings): RuleSet {
-	const categories = settings.categories ?? ({} as Record<SyncCategoryId, boolean>);
-	const excludedPlugins = (settings.excludedPlugins ?? []).map((s) => s.trim()).filter(Boolean);
+/** 由设置构建规则集；传入 overrides 时按目标库覆盖类别开关 / 追加排除项（T20） */
+export function buildRuleSet(settings: ConfigSyncSettings, overrides?: TargetRuleOverrides): RuleSet {
+	const categories = {
+		...(settings.categories ?? ({} as Record<SyncCategoryId, boolean>)),
+		...(overrides?.categories ?? {}),
+	};
+	const excludedPlugins = [
+		...(settings.excludedPlugins ?? []),
+		...(overrides?.excludedPlugins ?? []),
+	]
+		.map((s) => s.trim())
+		.filter(Boolean);
 	const selection = settings.pluginSelection ?? {};
-	const pathPatterns = (settings.excludedPaths ?? [])
+	const pathPatterns = [...(settings.excludedPaths ?? []), ...(overrides?.excludedPaths ?? [])]
 		.map((s) => s.trim())
 		.filter(Boolean)
 		.map((s) => globToRegExp(s));
@@ -155,4 +163,26 @@ export function parseList(raw: string): string[] {
 		.split(/[\n,;]+/)
 		.map((s) => s.trim())
 		.filter(Boolean);
+}
+
+/* ---------------------------- 规则模板（T20） ---------------------------- */
+
+export type RuleTemplateId = "excludeData" | "pluginsThemes" | "appearanceSnippets";
+
+/** 应用快捷模板，返回新的分类开关表（纯函数，便于测试与 UI 复用） */
+export function applyRuleTemplate(
+	categories: Record<SyncCategoryId, boolean>,
+	id: RuleTemplateId
+): Record<SyncCategoryId, boolean> {
+	if (id === "excludeData") {
+		return { ...categories, pluginData: false };
+	}
+	const enabled = new Set<SyncCategoryId>(
+		id === "pluginsThemes"
+			? ["plugins", "pluginData", "themes", "communityPlugins"]
+			: ["appearance", "snippets"]
+	);
+	const next = {} as Record<SyncCategoryId, boolean>;
+	for (const c of CATEGORIES) next[c.id] = enabled.has(c.id);
+	return next;
 }

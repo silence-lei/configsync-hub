@@ -115,7 +115,7 @@ for (const [file, src] of sources) {
 	// 只检查直接面向用户的 UI 层；core/platform 的错误串属于内部诊断信息
 	if (!r.startsWith("src/ui/") && r !== "src/main.ts") continue;
 	// 只扫可能出现在界面上的行：跳过纯日志行与原生选择器提示语
-	const lines = src.split("\n").filter((l) => !/\b(logger|log|debugLog|debugWarn)\b[^\n]*\(|prompt:/.test(l));
+	const lines = src.split("\n").filter((l) => !/\b(logger|log|debugLog|debugWarn)\b[^\n]*\(/.test(l));
 	const hits = [];
 	for (const line of lines) {
 		const m = line.match(/(["'`])[^"'`]*[\u4e00-\u9fa5][^"'`]*\1/g);

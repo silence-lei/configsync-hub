@@ -79,6 +79,8 @@ Exclusion rules (Content tab):
 - **Excluded plugins**: plugin ids such as `dataview`; equivalent to switching the plugin off in the list.
 - **Excluded paths**: glob patterns with `*` / `**`, for example `plugins/*/data.json` or `themes/**/*.css`.
 - **Delete target files missing from the Hub**: off by default, so the plugin only adds and overwrites.
+- **Per-vault rules** (Targets tab → Rules): override category toggles and add extra excluded plugins/paths for a single vault; the Content tab also offers one-click presets (exclude all data.json / plugins + themes / appearance + snippets).
+- **Plugin version checks**: when a target vault has a newer plugin version than the Hub, the sync preview warns about the downgrade; enable "Skip plugins that would be downgraded" in Advanced to leave such plugins untouched.
 
 ---
 
@@ -108,7 +110,7 @@ Usage: `Settings → ConfigSync Hub → Cloud sync` → add a remote → enter c
 - "Check cloud on startup" and "Push to cloud after pushing to Hub" are both off by default.
 - Before pulling, the local Hub is archived to `<Hub>/remote-backups/` (latest 5 kept).
 - If the version matches, pulling does nothing. Use "Force pull (ignore version)" when the local Hub was damaged without a version bump.
-- ⚠️ Credentials are stored in plain text in the plugin's `data.json`. Do not configure them on an untrusted machine.
+- ⚠️ Credentials are encrypted with the OS secure storage (Electron `safeStorage`) before being written to the plugin's `data.json`; if unavailable they are encrypted with a machine-bound key (re-authorize after moving machines). Do not configure them on a shared or untrusted machine.
 
 ---
 
@@ -147,8 +149,8 @@ Requests are made only after you add and enable a remote in the Cloud sync tab:
 | Local folder / sync drive | No network requests | Local file writes only |
 
 - Only two files are uploaded: `configsync-hub.zip` and `configsync-hub.meta.json`. **No note content.**
-- Google Drive and OneDrive authorization starts a **temporary** HTTP listener on `127.0.0.1:53682` (configurable) and closes it as soon as the token is received.
-- Credentials are stored in plain text in `data.json`. Avoid configuring them on shared machines.
+- Google Drive and OneDrive authorization starts a **temporary** HTTP listener on `127.0.0.1:53682` with callback path `/callback` (port configurable; register `http://127.0.0.1:<port>/callback` as the redirect URI) and closes it as soon as the token is received.
+- Credentials are encrypted with the OS secure storage (Electron `safeStorage`) before being stored in `data.json`; if unavailable a machine-bound key is used (re-authorize after moving machines). Avoid configuring them on shared machines.
 - **No telemetry, no analytics, no crash reporting.**
 - To go fully offline, disable or remove every cloud remote.
 
@@ -258,7 +260,8 @@ Every platform-specific or internal API (`FileSystemAdapter.getBasePath()`, the 
 - **FR-301~303/308** Full and single-vault sync, incremental updates, failure isolation and summary report.
 - **FR-307** Dry-run preview before syncing.
 - **FR-501~505** Automatic backups, retention, one-click restore, export/import zip.
-- **FR-601~603** Category toggles, whole-plugin exclusion, glob path exclusion.
+- **FR-601~603** Category toggles, whole-plugin exclusion, glob path exclusion, quick presets.
+- **FR-604** Per-vault override rules (categories, excluded plugins and paths), plugin version diff warnings and optional skip on downgrade.
 - **FR-701~704** Six-tab settings UI, nine commands, result notices with details, sync log.
 - **Cloud sync** Hub snapshot packing/unpacking, GitHub/GitLab/Gitea/Google Drive/OneDrive/WebDAV/local folder, OAuth PKCE, startup check.
 - **FR-304/305/306** Startup check, automatic push (polling plus debounce), scheduled sync.
@@ -268,7 +271,6 @@ Every platform-specific or internal API (`FileSystemAdapter.getBasePath()`, the 
 
 - **FR-203** Target vault groups (P1).
 - **FR-401~403** Two-way sync and conflict resolution (v1.x).
-- **FR-604** Per-vault override rules (P2).
 - Full mobile support (v2.0): the mobile sandbox cannot read or write other vaults, so only export/import zip or a Hub inside a synced folder works.
 - Hub version tree and arbitrary version rollback (open question 3).
 

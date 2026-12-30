@@ -8,6 +8,7 @@ import { RemoteConfig, RemoteSnapshotMeta } from "../../core/types";
 import { RemoteTransport } from "../../core/remote/types";
 import { http, httpBuffer } from "./http";
 import { SnapshotZipName } from "./consts";
+import { csError } from "../../core/errors";
 
 interface WebDavCfg {
 	base: string;
@@ -22,7 +23,7 @@ function readCfg(cfg: RemoteConfig): WebDavCfg {
 	const base = (o["url"] || "").replace(/\/+$/, "");
 	const user = o["user"] || "";
 	const password = o["password"] || "";
-	if (!base) throw new Error("请填写 WebDAV 地址");
+	if (!base) throw csError("err.webdavUrlRequired", "请填写 WebDAV 地址");
 	const main = (o["path"] || SnapshotZipName).replace(/^\/+/, "");
 	return { base, user, password, main, meta: `${main}.meta.json` };
 }
@@ -54,7 +55,9 @@ async function readMeta(cfg: RemoteConfig): Promise<RemoteSnapshotMeta | null> {
 	const c = readCfg(cfg);
 	const res = await http(fileHref(c, c.meta), { headers: authHeader(c), timeoutMs: 20000 });
 	if (res.status === 404) return null;
-	if (!res.ok) throw new Error(`读取 meta 失败（HTTP ${res.status}）`);
+	if (!res.ok) {
+		throw csError("err.webdavReadMetaFailed", `读取 meta 失败（HTTP ${res.status}）`, { status: res.status });
+	}
 	try {
 		return JSON.parse(res.text) as RemoteSnapshotMeta;
 	} catch {
@@ -71,8 +74,10 @@ export const webdavTransport: RemoteTransport = {
 		const c = readCfg(cfg);
 		const meta = await readMeta(cfg);
 		const res = await httpBuffer(fileHref(c, c.main), { headers: authHeader(c), timeoutMs: 180000 });
-		if (res.status === 404) throw new Error("WebDAV 上没有找到快照文件");
-		if (res.status !== 200) throw new Error(`下载失败（HTTP ${res.status}）`);
+		if (res.status === 404) throw csError("err.webdavNoSnapshot", "WebDAV 上没有找到快照文件");
+		if (res.status !== 200) {
+			throw csError("err.downloadFailed", `下载失败（HTTP ${res.status}）`, { status: res.status });
+		}
 		return {
 			meta: meta ?? { version: "", updatedAt: new Date().toISOString(), bytes: res.buffer.length, fileCount: 0 },
 			data: res.buffer,
@@ -88,20 +93,38 @@ export const webdavTransport: RemoteTransport = {
 			body: snapshot,
 			timeoutMs: 180000,
 		});
-		if (!putMain.ok) throw new Error(`上传快照失败（HTTP ${putMain.status}）: ${putMain.text.slice(0, 200)}`);
+		if (!putMain.ok) {
+			throw csError("err.webdavUploadSnapshotFailed", `上传快照失败（HTTP ${putMain.status}）: ${putMain.text.slice(0, 200)}`, {
+				status: putMain.status,
+				detail: putMain.text.slice(0, 200),
+			});
+		}
 		const putMeta = await http(fileHref(c, c.meta), {
 			method: "PUT",
 			headers: { ...authHeader(c), "content-type": "application/json" },
 			body: Buffer.from(JSON.stringify(meta, null, 2), "utf8"),
 			timeoutMs: 60000,
 		});
-		if (!putMeta.ok) throw new Error(`上传 meta 失败（HTTP ${putMeta.status}）: ${putMeta.text.slice(0, 200)}`);
+		if (!putMeta.ok) {
+			throw csError("err.webdavUploadMetaFailed", `上传 meta 失败（HTTP ${putMeta.status}）: ${putMeta.text.slice(0, 200)}`, {
+				status: putMeta.status,
+				detail: putMeta.text.slice(0, 200),
+			});
+		}
 	},
 
 	async test(cfg: RemoteConfig): Promise<void> {
 		const c = readCfg(cfg);
 		const res = await http(`${c.base}/`, { method: "PROPFIND", headers: { ...authHeader(c), depth: "0" }, timeoutMs: 20000 });
-		if (res.status === 401) throw new Error("账号或密码错误（HTTP 401）");
-		if (!res.ok && res.status !== 404) throw new Error(`连接失败（HTTP ${res.status}）: ${res.text.slice(0, 160)}`);
+		if (res.status === 401) throw csError("err.webdavUnauthorized", "账号或密码错误（HTTP 401）");
+		if (res.status === 404) {
+			throw csError("err.webdavNotFound", "WebDAV 地址不存在（HTTP 404），请检查 URL");
+		}
+		if (!res.ok) {
+			throw csError("err.connectFailed", `连接失败（HTTP ${res.status}）: ${res.text.slice(0, 160)}`, {
+				status: res.status,
+				detail: res.text.slice(0, 160),
+			});
+		}
 	},
 };

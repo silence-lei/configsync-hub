@@ -57,3 +57,13 @@ export function manifestPluginVersions(manifest: HubManifest): Record<string, st
 	}
 	return out;
 }
+
+/** manifest 中仍存在的插件 id 列表（用于过滤 Hub/config 里已卸载但残留的插件目录） */
+export function manifestPluginIds(manifest: HubManifest): string[] {
+	const ids = new Set<string>();
+	for (const f of manifest.files) {
+		const match = /^plugins\/([^/]+)\//.exec(f.path);
+		if (match) ids.add(match[1]);
+	}
+	return [...ids].sort();
+}

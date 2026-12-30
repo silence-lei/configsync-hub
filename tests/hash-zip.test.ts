@@ -53,3 +53,34 @@ test("zip 自动选择压缩或存储", () => {
 	assert.ok(zip.length < compressible.length, "可压缩内容应显著变小");
 	assert.equal(readZip(zip)[0].data.length, compressible.length);
 });
+
+test("T03：zip 拒绝路径穿越、绝对路径与盘符条目", () => {
+	const unsafe = ["../evil.txt", "a/../../evil.txt", "/etc/passwd", "C:/evil.txt", "C:\\evil.txt", "a\\..\\..\\evil.txt"];
+	for (const name of unsafe) {
+		const zip = createZip([{ name, data: Buffer.from("x", "utf8") }]);
+		assert.throws(() => readZip(zip), /路径不安全/, `应拒绝 ${name}`);
+	}
+	// 正常相对路径不受影响
+	const ok = createZip([{ name: "plugins/dataview/main.js", data: Buffer.from("ok", "utf8") }]);
+	assert.equal(readZip(ok)[0].name, "plugins/dataview/main.js");
+});
+
+test("T03：zip 读取校验 CRC，篡改内容会抛出", () => {
+	const zip = createZip([{ name: "a.txt", data: Buffer.from("hello", "utf8") }]);
+	assert.equal(readZip(zip)[0].data.toString("utf8"), "hello");
+	const nameLen = zip.readUInt16LE(26);
+	const payloadOffset = 30 + nameLen;
+	const tampered = Buffer.from(zip);
+	tampered[payloadOffset] = tampered[payloadOffset] ^ 0xff;
+	assert.throws(() => readZip(tampered), /CRC 校验失败/);
+});
+
+test("T03：zip 条目数与解压总大小上限", () => {
+	const zip = createZip([
+		{ name: "a.txt", data: Buffer.from("12345", "utf8") },
+		{ name: "b.txt", data: Buffer.from("67890", "utf8") },
+	]);
+	assert.throws(() => readZip(zip, { maxEntries: 1 }), /条目数量超过上限/);
+	assert.throws(() => readZip(zip, { maxTotalBytes: 8 }), /解压总大小超过上限/);
+	assert.equal(readZip(zip, { maxEntries: 2, maxTotalBytes: 10 }).length, 2);
+});

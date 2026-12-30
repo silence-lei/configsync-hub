@@ -5,12 +5,13 @@ import type ConfigSyncPlugin from "../main";
 import { CATEGORIES, ConfigSyncSettings, defaultSettings, PluginInventoryItem, RemoteConfig, VaultTarget } from "../core/types";
 import { checkHub } from "../core/engine";
 import { hubBackupDir, vaultBackupDir } from "../core/paths";
-import { parseList } from "../core/rules";
+import { applyRuleTemplate, parseList, RuleTemplateId } from "../core/rules";
 import { pickDirectory, revealPath } from "./folderPicker";
 import { BackupListModal, ConfirmModal, formatSize } from "./modals";
 import { LangPref } from "../i18n";
 import { newRemoteConfig, REMOTE_SPECS } from "../platform/remote";
 import { RemoteEditModal } from "./remoteModal";
+import { TargetRulesModal } from "./targetRulesModal";
 import { setDebugEnabled } from "../platform/debug";
 
 type TabId = "hub" | "targets" | "content" | "cloud" | "backup" | "advanced";
@@ -118,7 +119,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			)
 			.addButton((b) =>
 				b.setButtonText(t("common.browse")).onClick(async () => {
-					const picked = await pickDirectory(this.app);
+					const picked = await pickDirectory(this.app, t("picker.hubDir"));
 					if (picked) {
 						s.hubPath = picked;
 						await this.plugin.saveSettings();
@@ -191,7 +192,8 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 		}
 		const health = await checkHub(this.plugin.platform.fs, s.hubPath);
 		const box = el.createDiv({ cls: `configsync-hub-health-box is-${health.level}` });
-		box.createDiv({ text: `${t("hub.health")}：${health.message}` });
+		const healthText = health.key ? t(health.key, health.params) : health.message;
+		box.createDiv({ text: `${t("hub.health")}：${healthText}` });
 		if (health.manifest) {
 			const m = health.manifest;
 			const info = box.createDiv({ cls: "configsync-hub-muted" });
@@ -231,7 +233,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 			)
 			.addButton((b) =>
 				b.setButtonText(t("common.browse")).onClick(async () => {
-					const picked = await pickDirectory(this.app);
+					const picked = await pickDirectory(this.app, t("picker.targetDir"));
 					if (!picked) return;
 					await this.plugin.addTarget(picked);
 					this.update();
@@ -289,11 +291,21 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 
 		const row = new Setting(parent)
 			.setName(`${target.name}${isCurrent ? ` · ${t("common.currentVault")}` : ""}`)
-			.setDesc(`${target.path} · ${t(statusKey)}`)
+			.setDesc(`${target.path} · ${t(statusKey)}${target.overrides ? ` · ${t("targets.rulesCustom")}` : ""}`)
 			.addToggle((tg) =>
 				tg.setValue(target.enabled).onChange(async (v) => {
 					target.enabled = v;
 					await this.plugin.saveSettings();
+				})
+			)
+			.addButton((b) =>
+				b.setButtonText(t("targets.rules")).onClick(() => {
+					new TargetRulesModal(this.app, t, target, async (overrides) => {
+						if (overrides) target.overrides = overrides;
+						else delete target.overrides;
+						await this.plugin.saveSettings();
+						this.update();
+					}).open();
 				})
 			)
 			.addButton((b) =>
@@ -361,6 +373,31 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 				);
 				if (this.pluginsExpanded) await this.renderPluginList(body);
 			}
+		}
+
+		// 快捷模板（T20）：只改分类开关，不动排除列表
+		new Setting(body).setName(t("content.templates")).setDesc(t("content.templatesDesc")).setHeading();
+		const presets: { id: RuleTemplateId; nameKey: string; descKey: string }[] = [
+			{ id: "excludeData", nameKey: "content.template.excludeData", descKey: "content.template.excludeDataDesc" },
+			{ id: "pluginsThemes", nameKey: "content.template.pluginsThemes", descKey: "content.template.pluginsThemesDesc" },
+			{
+				id: "appearanceSnippets",
+				nameKey: "content.template.appearanceSnippets",
+				descKey: "content.template.appearanceSnippetsDesc",
+			},
+		];
+		for (const preset of presets) {
+			new Setting(body)
+				.setName(t(preset.nameKey))
+				.setDesc(t(preset.descKey))
+				.addButton((b) =>
+					b.setButtonText(t("content.applyTemplate")).onClick(async () => {
+						s.categories = applyRuleTemplate(s.categories, preset.id);
+						await this.plugin.saveSettings();
+						new Notice(t("notice.templateApplied", { name: t(preset.nameKey) }));
+						this.update();
+					})
+				);
 		}
 
 		new Setting(body)
@@ -580,6 +617,27 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 		for (const cfg of s.remotes) {
 			await this.renderRemoteRow(listEl, cfg);
 		}
+
+		new Setting(body)
+			.setName(t("cloud.clearCredentials"))
+			.setDesc(t("cloud.clearCredentialsDesc"))
+			.addButton((b) =>
+				b
+					.setButtonText(t("cloud.clearCredentials"))
+					.setDestructive()
+					.onClick(() => {
+						new ConfirmModal(this.app, {
+							title: t("cloud.clearCredentials"),
+							message: t("cloud.clearCredentialsConfirm"),
+							confirmText: t("common.confirm"),
+							cancelText: t("common.cancel"),
+							danger: true,
+							onConfirm: async () => {
+								await this.plugin.clearAllRemoteCredentials();
+							},
+						}).open();
+					})
+			);
 	}
 
 	private async renderRemoteRow(parent: HTMLElement, cfg: RemoteConfig): Promise<void> {
@@ -631,6 +689,7 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 				if (idx >= 0) s.remotes[idx] = remote;
 				else s.remotes.push(remote);
 				await this.plugin.saveSettings();
+				this.plugin.invalidateRemoteState(remote.id);
 				new Notice(t("notice.remoteSaved", { name: remote.name }));
 				this.update();
 			},
@@ -911,6 +970,16 @@ export class ConfigSyncSettingTab extends PluginSettingTab {
 					this.update();
 				});
 			});
+
+		new Setting(body)
+			.setName(t("advanced.skipPluginDowngrade"))
+			.setDesc(t("advanced.skipPluginDowngradeDesc"))
+			.addToggle((tg) =>
+				tg.setValue(s.skipPluginDowngrade).onChange(async (v) => {
+					s.skipPluginDowngrade = v;
+					await this.plugin.saveSettings();
+				})
+			);
 
 		new Setting(body)
 			.setName(t("advanced.confirmBeforeSync"))

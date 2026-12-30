@@ -93,7 +93,7 @@ export class RemoteEditModal extends Modal {
 			}
 			new Setting(contentEl)
 				.setName(t("remote.redirectPortHelp"))
-				.setDesc(t("remote.redirectPortHelpDesc", { url: `http://127.0.0.1:${cfg.options["redirectPort"] || 53682}` }));
+				.setDesc(t("remote.redirectPortHelpDesc", { url: `http://127.0.0.1:${cfg.options["redirectPort"] || 53682}/callback` }));
 		}
 
 		if (spec.helpUrl && !spec.oauth) {
