@@ -14,6 +14,7 @@ import {
 } from "../src/core/remote/sync";
 import { compareVersions, RemoteTransport } from "../src/core/remote/types";
 import { scanPluginInventory } from "../src/core/inventory";
+import { manifestPluginIds } from "../src/core/manifest";
 import { buildRuleSet } from "../src/core/rules";
 import { defaultSettings } from "../src/core/types";
 
@@ -245,4 +246,31 @@ test("逐插件勾选：关闭的插件不参与同步，未列出的默认同�
 	t.excludedPlugins = ["templater"];
 	const r2 = buildRuleSet(t);
 	assert.equal(r2.excludedBy("plugins/templater/main.js"), "plugin");
+});
+
+test("插件清单重扫：Hub 物理目录残留的已卸载插件不会再出现", async () => {
+	const fs = new MemoryFs();
+	const manifest: HubManifest = {
+		schemaVersion: 1,
+		configVersion: "2026.12.30-1",
+		updatedAt: "2026-12-30T00:00:00.000Z",
+		files: [
+			{ path: "plugins/dataview/manifest.json", sha256: "a", size: 1, mtime: "2026-12-30T00:00:00.000Z" },
+			{ path: "plugins/dataview/main.js", sha256: "b", size: 1, mtime: "2026-12-30T00:00:00.000Z" },
+		],
+	};
+	fs.seed(path.join(HUB, "config/plugins/dataview/manifest.json"), JSON.stringify({ id: "dataview", version: "0.5.0" }));
+	// Hub 目录里仍残留从源库删除的插件（不在 manifest 中）
+	fs.seed(path.join(HUB, "config/plugins/stale-plugin/manifest.json"), JSON.stringify({ id: "stale-plugin", version: "1.0.0" }));
+	fs.seed(path.join(SOURCE, ".obsidian/plugins/dataview/manifest.json"), JSON.stringify({ id: "dataview", version: "0.5.1" }));
+	fs.seed(path.join(SOURCE, ".obsidian/plugins/new-in-vault/manifest.json"), JSON.stringify({ id: "new-in-vault", version: "2.0.0" }));
+
+	const items = await scanPluginInventory(
+		fs,
+		[{ dir: path.join(HUB, "config"), allowIds: manifestPluginIds(manifest) }, path.join(SOURCE, ".obsidian")],
+		["configsync-hub"]
+	);
+	const ids = items.map((i) => i.id);
+	assert.deepEqual(ids, ["dataview", "new-in-vault"]);
+	assert.ok(!ids.includes("stale-plugin"), "Hub 中不在 manifest 的孤儿插件不应显示");
 });

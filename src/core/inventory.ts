@@ -52,15 +52,32 @@ async function readDirPlugins(fs: FsApi, rootDir: string, out: Map<string, Plugi
 }
 
 /**
+ * 扫描来源：字符串表示整个目录都采信；
+ * 对象形式可带 allowIds（例如 Hub 只采信 manifest 中仍存在的插件，忽略历史孤儿目录）。
+ */
+export type InventoryScanDir = string | { dir: string; allowIds?: Iterable<string> };
+
+/**
  * @param dirs 需要扫描的根目录（Hub 的 config 目录、vault 的 .obsidian 目录等）
  * @param excludeIds 需要忽略的插件 id（例如本插件自身）
  */
-export async function scanPluginInventory(fs: FsApi, dirs: string[], excludeIds: string[] = []): Promise<PluginInventoryItem[]> {
+export async function scanPluginInventory(
+	fs: FsApi,
+	dirs: InventoryScanDir[],
+	excludeIds: string[] = []
+): Promise<PluginInventoryItem[]> {
 	const exclude = new Set(excludeIds);
 	const merged = new Map<string, PluginInventoryItem>();
-	for (const dir of dirs) {
+	for (const entry of dirs) {
+		const dir = typeof entry === "string" ? entry : entry.dir;
 		if (!dir) continue;
-		await readDirPlugins(fs, dir, merged);
+		const allow = typeof entry === "string" || !entry.allowIds ? null : new Set(entry.allowIds);
+		const found = new Map<string, PluginInventoryItem>();
+		await readDirPlugins(fs, dir, found);
+		for (const [id, item] of found) {
+			if (allow && !allow.has(id)) continue;
+			merged.set(id, item);
+		}
 	}
 	const out: PluginInventoryItem[] = [];
 	for (const item of merged.values()) {

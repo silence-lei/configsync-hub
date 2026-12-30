@@ -40,6 +40,8 @@ import { getTransport, authorizeRemote } from "./platform/remote";
 import { openExternal as openExternalLink } from "./platform/remote/oauth";
 import { PLUGIN_ID } from "./core/rules";
 import { scanPluginInventory } from "./core/inventory";
+import type { InventoryScanDir } from "./core/inventory";
+import { loadHubManifest, manifestPluginIds } from "./core/manifest";
 import { planRemote, pullFromRemote, pushToRemote } from "./core/remote/sync";
 
 const AUTO_PUSH_POLL_MS = 5000;
@@ -754,12 +756,27 @@ export default class ConfigSyncPlugin extends Plugin {
 
 	/** 扫描 Hub 与当前库里的插件，刷新勾选列表的数据来源（注意：不要在这里重绘设置页，清单为空时会与 display() 互相触发死循环） */
 	async scanPluginInventory(): Promise<PluginInventoryItem[]> {
-		const dirs: string[] = [];
-		if (this.hubPath && existsSync(this.hubPath)) dirs.push(hubConfigDir(this.hubPath));
+		const dirs: InventoryScanDir[] = [];
+		if (this.hubPath && existsSync(this.hubPath)) {
+			const hubDir = hubConfigDir(this.hubPath);
+			const manifest = await loadHubManifest(this.fs, this.hubPath);
+			if (manifest) {
+				// Hub 的 config/ 里可能残留已卸载插件的旧目录；以 manifest 里仍活跃的插件为准
+				dirs.push({ dir: hubDir, allowIds: manifestPluginIds(manifest) });
+			} else {
+				// 没有有效 manifest 时退回物理扫描（兼容老 Hub / 未初始化场景）
+				dirs.push(hubDir);
+			}
+		}
 		const vaultPath = this.currentVaultPath;
 		if (vaultPath) dirs.push(vaultConfigDir(vaultPath));
 		const items = await scanPluginInventory(this.fs, dirs, [PLUGIN_ID]);
 		this.settings.pluginInventory = items;
+		// 清理已不存在的插件在勾选表里的历史键，避免 pluginSelection 越积越多
+		const currentIds = new Set(items.map((item) => item.id));
+		for (const id of Object.keys(this.settings.pluginSelection)) {
+			if (!currentIds.has(id)) delete this.settings.pluginSelection[id];
+		}
 		await this.saveSettings();
 		return items;
 	}
